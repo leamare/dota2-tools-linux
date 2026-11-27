@@ -673,7 +673,9 @@ def prepare(tools, addon, map_name, frames_dir, rect=None, log=print, progress=n
         data = core.vpk_read(source, rel)
         if data is None:
             raise SystemExit(f"{rel}: not in {source}")
-        map_edits.setdefault(rel, []).append((data, mapinfo.resource_replace_strings(data, pairs)))
+        # Transform the original compressed resource before applying other
+        # scripts' plain byte replacements to the result.
+        map_edits[rel] = [(data, mapinfo.resource_replace_strings(data, pairs))] + map_edits.get(rel, [])
     session_map = map_name
     if map_edits:
         session_map = f"{map_name}_dota2tools"

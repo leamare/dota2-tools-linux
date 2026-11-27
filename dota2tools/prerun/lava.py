@@ -7,10 +7,12 @@ itself, which a render addon can't change), so in the tools the lava draws
 as dark, unlit rock. Here the lava is copied into render-addon models on an
 unlit material of the lava layer's own texture, and put into the SFM session
 just above the map's. Roshan's pit and the small pools keep their original
-meshes and get a plain light bake, without growth or grass removal. On dota,
-builtin:dire_lava_corner (with this script in the pre-run list too) joins the
-Dire base's three connected channels round its corner. Large joined channels
-are tiled, but every tile samples one light field and one coarse coverage
+meshes and get a plain light bake, without growth or grass removal. When a
+terrain matches Dota's three-channel layout but omits Roshan's surface (TI10),
+that mesh alone is restored from default Dota and baked with the terrain's own
+material and tint. builtin:dire_lava_corner (with this script in the pre-run
+list too) joins the three channels only after their geometry matches. Large
+joined channels are tiled, but every tile samples one light field and one coarse coverage
 field for the whole spatial group, avoiding brightness and false-border
 seams. Tile meshes clip to non-overlapping ownership rectangles inside their
 gutters.
@@ -67,6 +69,49 @@ DIRE_LEAVES = "materials/models/props_tree/tree_oak_leaves_08.vmat"
 # tested away (SFM draws a translucent one at opacity 0 as opaque black).
 HIDDEN = {"F_ALPHA_TEST": 1, "F_TRANSLUCENT": 0, "F_ADDITIVE_BLEND": 0,
           "F_DO_NOT_CAST_SHADOWS": 1, "g_flAlphaTestReference": 0.5}
+DIRE_CHANNELS = ((6784.0, 8704.0, 2253.2, 5630.0),
+                 (4102.2, 8192.0, 6656.0, 8072.7),
+                 (7417.2, 8705.2, 4607.7, 7296.0))
+ROSHAN_BOUNDS = (-3548.7, -3094.1, 2524.4, 2877.1)
+
+
+def face_bounds(P, tris):
+    """World XY bounds of a face set, or None when empty."""
+    if not tris:
+        return None
+    import numpy as np
+    V = np.asarray(P, np.float32)[np.asarray(tris, np.int64)]
+    return (float(V[..., 0].min()), float(V[..., 0].max()),
+            float(V[..., 1].min()), float(V[..., 1].max()))
+
+
+def bounds_match(actual, expected, tolerance=192.0):
+    return actual is not None and max(abs(a - b) for a, b in zip(actual, expected)) <= tolerance
+
+
+def dire_channel_sets(P, sets):
+    """The exact three connected Dire channels, identified by their geometry."""
+    import itertools
+    boxes = {i: face_bounds(P, tris) for i, tris in enumerate(sets) if tris}
+
+    def meet(a, b):
+        return not (a[1] < b[0] or b[1] < a[0] or a[3] < b[2] or b[3] < a[2])
+
+    picked = {i for i, b in boxes.items() if meet(b, dlc.CORNER_BOX)}
+    grew = True
+    while grew:
+        grew = False
+        for i, b in boxes.items():
+            if i not in picked and any(meet(b, boxes[j]) for j in picked):
+                picked.add(i)
+                grew = True
+    if len(picked) != len(DIRE_CHANNELS):
+        return set()
+    actual = [boxes[i] for i in sorted(picked)]
+    if any(all(bounds_match(a, e) for a, e in zip(actual, order))
+           for order in itertools.permutations(DIRE_CHANNELS)):
+        return picked
+    return set()
 
 
 def lava_layer(m):
@@ -1169,30 +1214,17 @@ def bake_plain(ctx, stem, m, layer, tint, P, tris, repeat, data=None, roshan=Fal
 
 
 def corner_sets(ctx, P, sets):
-    """Indices of the face sets the Dire corner's bake takes: those reaching
-    into its area and every set touching them (the channels it joins), on
-    dota with builtin:dire_lava_corner on; none otherwise."""
-    import numpy as np
-    if not dlc.enabled(ctx):
+    """The three known Dire channels when the corner script is requested.
+
+    A successful match arms the corner functions for this render. Maps with
+    different geometry receive no manual join polygons or bank replacement.
+    """
+    if not dlc.requested(ctx):
         return set()
-    boxes = {}
-    for i, tris in enumerate(sets):
-        if tris:
-            V = np.asarray(P, np.float32)[np.asarray(tris, np.int64)]
-            boxes[i] = (float(V[..., 0].min()), float(V[..., 0].max()),
-                        float(V[..., 1].min()), float(V[..., 1].max()))
-
-    def meet(a, b):
-        return not (a[1] < b[0] or b[1] < a[0] or a[3] < b[2] or b[3] < a[2])
-
-    picked = {i for i, b in boxes.items() if meet(b, dlc.CORNER_BOX)}
-    grew = True
-    while grew:
-        grew = False
-        for i, b in boxes.items():
-            if i not in picked and any(meet(b, boxes[j]) for j in picked):
-                picked.add(i)
-                grew = True
+    picked = dire_channel_sets(P, sets)
+    if picked:
+        ctx._dire_corner_compatible = True
+        ctx.log(f"lava: matched Dire corner face sets {sorted(picked)}; joined bake enabled")
     return picked
 
 
@@ -1206,14 +1238,27 @@ def south_blend(ctx):
 
 
 def roshan_set(ctx, P, tris):
-    """The base Dota map's Roshan-pit face set, by its world bounds."""
-    if ctx.map != "dota" or ctx.addon or not tris:
-        return False
-    import numpy as np
-    V = np.asarray(P, np.float32)[np.asarray(tris, np.int64)]
-    x = (float(V[..., 0].min()) + float(V[..., 0].max())) / 2
-    y = (float(V[..., 1].min()) + float(V[..., 1].max())) / 2
-    return -3900 <= x <= -2700 and 2100 <= y <= 3300
+    """Dota's Roshan-pit face set on any matching terrain, by world bounds."""
+    return bounds_match(face_bounds(P, tris), ROSHAN_BOUNDS, tolerance=128.0)
+
+
+def default_roshan(ctx, rel):
+    """Default Dota's missing Roshan surface and donor vertex-paint streams.
+
+    TI10 has the same three Dire channels but omits this face set. The caller
+    checks that layout first, so unrelated maps never receive donor geometry.
+    """
+    if ctx.map == "dota" and not ctx.addon:
+        return None
+    data = mapinfo.read(ctx.tools, "", "dota", rel)
+    if not data:
+        return None
+    meshes = mapinfo.decompile_model(data)
+    if not meshes:
+        return None
+    P, N, sets = meshes[0]
+    tris = [t for fs in sets for t in fs if roshan_set(ctx, P, fs)]
+    return (P, N, tris, data) if tris else None
 
 
 def plain_piece(ctx, stem, mat, m, layer, tint, P, N, tris, data, repeat, roshan=False):
@@ -1296,6 +1341,17 @@ def run(ctx):
             plain_piece(ctx, f"{base}_roshan", mat, m, layer, [v * gain for v in tint], P, N, roshan,
                         data, float(ctx.options.get("plain_repeat", 1200.0)), roshan=True)
             ctx.log(f"lava: Roshan brightness {gain:g}")
+        elif bake_enabled and dire_channel_sets(P, sets) and not any(
+                bounds_match(face_bounds(P, fs), ROSHAN_BOUNDS, tolerance=384.0) for fs in sets):
+            donor = default_roshan(ctx, rel)
+            if donor:
+                dP, dN, dTris, donor_data = donor
+                gain = float(ctx.options.get("roshan_brightness", 1.8))
+                plain_piece(ctx, f"{base}_roshan", mat, m, layer, [v * gain for v in tint],
+                            dP, dN, dTris, donor_data,
+                            float(ctx.options.get("plain_repeat", 1200.0)), roshan=True)
+                ctx.log(f"lava: restored Roshan's missing surface from default Dota; "
+                        f"using {ctx.map}'s material and tint, brightness {gain:g}")
         if not picked:
             continue
         sets = [fs for i, fs in enumerate(sets) if i in picked]

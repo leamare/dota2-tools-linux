@@ -13,8 +13,9 @@ the Dire tile set's and everything else to itself, and that cell alone uses
 it. The map and its tile sets stay as they are.
 
 Options (settings.json, render.riverbed): "cells" ([[column, row], ...];
-default [[35, 35]] on dota, none elsewhere) and "layer" (the tile grid
-layer, default "defaultLayer").
+default [[35, 35]]) and "layer" (the tile grid layer, default
+"defaultLayer"). Every candidate must match the known visible tile and its
+four neighbours before anything is changed.
 """
 import re
 import uuid
@@ -22,7 +23,7 @@ from pathlib import PurePosixPath
 
 from dota2tools import maprender
 
-CELLS = {"dota": [[35, 35]]}
+CELLS = [[35, 35]]
 
 
 def _uuids(block):
@@ -84,15 +85,49 @@ def clone(text, old, new):
     return text.replace("\n", "\r\n"), index
 
 
+def _cell_array(text, layer, name):
+    """(width, height, integer values, body span) of one layer's cell array."""
+    m = re.search(r'"CDmeDotaTileGrid"\s*\{\s*"id" "elementid" "[^"]+"\s*"name" "string" "%s"'
+                  % re.escape(layer), text)
+    if not m:
+        raise SystemExit(f"riverbed: no tile grid layer {layer}")
+    next_layer = text.find('\n"CDmeDotaTileGrid"', m.end())
+    end = next_layer if next_layer >= 0 else len(text)
+    block = text[m.start():end]
+    width = int(re.search(r'"gridWidth" "int" "(\d+)"', block).group(1))
+    height = int(re.search(r'"gridHeight" "int" "(\d+)"', block).group(1))
+    field = re.search(r'"%s" "\w+_array"\s*\[' % re.escape(name), block)
+    if not field:
+        raise SystemExit(f"riverbed: no {name} in tile grid layer {layer}")
+    a = m.start() + field.end()
+    e = text.index("]", a)
+    values = [int(v) for v in re.findall(r'"(-?\d+)"', text[a:e])]
+    if len(values) != width * height:
+        raise SystemExit(f"riverbed: {layer}'s {name} does not match its grid size")
+    return width, height, values, (a, e)
+
+
+def matching_cells(text, layer, cells):
+    """Candidates matching dota's stray mid tile and its four neighbours."""
+    width, height, tile, _ = _cell_array(text, layer, "cellsTileSet")
+    _w, _h, material, _ = _cell_array(text, layer, "cellsMaterialSet")
+    _w, _h, hidden, _ = _cell_array(text, layer, "cellsHidden")
+    out = []
+    for col, row in cells:
+        if not (1 <= col < width - 1 and 1 <= row < height - 1):
+            continue
+        i = row * width + col
+        if hidden[i] or tile[i] != 0 or material[i] != 0:
+            continue
+        if (tile[i + 1], tile[i + width], tile[i - 1], tile[i - width]) == (1, 1, 0, 0):
+            out.append([col, row])
+    return out
+
+
 def set_cells(text, layer, cells, value):
     """The map's text with `cells` ([[column, row]]) of tile grid layer
     `layer` on material set `value`."""
-    m = re.search(r'"name" "string" "%s"' % re.escape(layer), text)
-    if not m:
-        raise SystemExit(f"riverbed: no tile grid layer {layer}")
-    width = int(re.search(r'"gridWidth" "int" "(\d+)"', text[m.start():]).group(1))
-    a = text.index("[", text.index('"cellsMaterialSet" "int_array"', m.start())) + 1
-    e = text.index("]", a)
+    width, _height, _values, (a, e) = _cell_array(text, layer, "cellsMaterialSet")
     body = text[a:e]
     for col, row in cells:
         it = list(re.finditer(r'"(-?\d+)"', body))[row * width + col]
@@ -101,7 +136,7 @@ def set_cells(text, layer, cells, value):
 
 
 def run(ctx):
-    cells = ctx.options.get("cells", CELLS.get(ctx.map, []))
+    cells = ctx.options.get("cells", CELLS)
     if not cells:
         return
     src = maprender.map_source(ctx.tools, ctx.addon, ctx.map)
@@ -125,13 +160,21 @@ def run(ctx):
 
     radiant, dire = source(tile_sets[0]), source(tile_sets[1])
     old, new = riverbed_material(radiant), riverbed_material(dire)
-    if not old or not new:
-        ctx.log("riverbed: no riverbed materials in the tile sets")
+    if not old or not new or old == new:
+        ctx.log("riverbed: no distinct Radiant and Dire riverbed materials in the tile sets")
+        return
+    layer = ctx.options.get("layer", "defaultLayer")
+    try:
+        cells = matching_cells(text, layer, cells)
+    except SystemExit as exc:
+        ctx.log(f"riverbed: {exc}; map unchanged")
+        return
+    if not cells:
+        ctx.log(f"riverbed: no candidate in {layer} matches the known mid tile; map unchanged")
         return
     cloned, index = clone(radiant, old, new)
     path = PurePosixPath(tile_sets[0])
     rel = str(path.with_name(path.stem + "_d2t.vmap"))
-    layer = ctx.options.get("layer", "defaultLayer")
 
     def edit(t):
         t = t.replace(f'"string" "{tile_sets[0]}"', f'"string" "{rel}"')

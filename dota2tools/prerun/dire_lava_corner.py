@@ -1,4 +1,4 @@
-"""Pre-run script: the Dire base's lava corner on dota.
+"""Pre-run script: the Dire base's lava corner on matching Dota terrains.
 
 Dota 7.42 left the Dire base's lava as two channels that stop short of
 each other behind the fountain, cut off square by the map's black corner.
@@ -10,8 +10,9 @@ gets a dark-rock shelf of its own, lifted with its replacement ground; the
 lava the join makes darkens toward the stones in it as the map's does.
 
 The work is done by builtin:lava, which bakes the lava: this script holds
-the corner's shapes and turns them on. With it in the pre-run list (dota
-only), builtin:lava joins the corner; without it, the lava is the map's.
+the corner's shapes and turns them on. With it in the pre-run list,
+builtin:lava joins the corner only when the map has the three expected
+channel face sets; without it, the lava is the map's.
 Its options live with the lava's (settings.json, render.lava): "rim" (the
 rim's width, default 160), "rim_crust" (the black crust's, 36), "rim_shade"
 (the rock's brightness, 0.8), "shelf_fade" (72), "shelf_top" (120),
@@ -27,12 +28,15 @@ from dota2tools.prerun import corners
 SCRIPT = "builtin:dire_lava_corner"
 
 
-def enabled(ctx):
-    """On for dota with this script in the render's pre-run list."""
-    if ctx.map != "dota":
-        return False
+def requested(ctx):
+    """This script is enabled in the render's pre-run settings."""
     r = ctx.tools.settings["render"]
     return r.get("prerun_enabled", True) and SCRIPT in r.get("prerun", [])
+
+
+def enabled(ctx):
+    """Requested, and builtin:lava found the exact three-channel layout."""
+    return requested(ctx) and getattr(ctx, "_dire_corner_compatible", False)
 
 
 # The corner the join is made in (x0, x1, y0, y1): builtin:lava gives its
@@ -57,9 +61,12 @@ DIRE_JOIN = (
 DIRE_ROCK = (((4900, 7920), (7700, 7920), (7700, 7800), (4900, 7800)),)
 DIRE_GROUND = (((4900, 8120), (7700, 8120), (7700, 7920), (4900, 7920)),)
 DIRE_GROUND_Z = 256.0
-# Fullbright multipliers. Banks stay darker than the adjacent lit highground.
+# Default Dota's approved fullbright correction. Other terrains keep their
+# own layer colours instead of inheriting its blue cast.
 DIRE_BANK_TINT = (1.30, 1.20, 1.65)
 DIRE_GROUND_TINT = (1.24, 1.22, 1.66)
+DEFAULT_BANK_MATERIALS = {"materials/blends/mod_dire_000.vmat",
+                          "materials/blends/mod_dire_path_000.vmat"}
 
 
 # The north-east edge of the joined lava: the bank's line from the northern
@@ -193,19 +200,23 @@ def corner_bank(ctx, extent, shape, ground=False):
         models = mapinfo.world_models(ctx.tools, ctx.addon, ctx.map)
         layers = mapinfo.terrain_layers(ctx.tools, ctx.addon, ctx.map, models)
         if "dire" not in layers:
+            ctx._lava_bank_layers = ()
             return None
         blend = layers["dire"]["material"]
-        if "lava" in blend.split("/")[-1]:
-            blend = "materials/blends/mod_dire_000.vmat"
         m = mapinfo.material(ctx.tools, ctx.addon, ctx.map, blend)
-        main = (blend, 1 if "g_tColor1" in m["textures"] else 0)
+        main = None
+        if m and "lava" not in blend.split("/")[-1]:
+            main = (blend, 1 if "g_tColor1" in m["textures"] else 0)
         edge = mapinfo.edge_layers(ctx.tools, ctx.addon, ctx.map, "dire", models)
-        selected = edge.get("flat", main), edge.get("steep", edge.get("flat", main))
+        flat, steep = edge.get("flat", main), edge.get("steep", edge.get("flat", main))
+        selected = (flat, steep) if flat and steep else ()
         ctx._lava_bank_layers = selected
     if not selected:
         return None
     mat, layer = selected[0 if ground else 1]
     m = mapinfo.material(ctx.tools, ctx.addon, ctx.map, mat)
+    if not m or f"g_tColor{layer}" not in m["textures"]:
+        return None
     textures = getattr(ctx, "_lava_bank_textures", None)
     if textures is None:
         textures = ctx._lava_bank_textures = {}
@@ -224,6 +235,8 @@ def corner_bank(ctx, extent, shape, ground=False):
     colour = cv2.remap(tex, uu.astype(np.float32), vv.astype(np.float32), cv2.INTER_CUBIC,
                        borderMode=cv2.BORDER_WRAP)
     tint = DIRE_GROUND_TINT if ground else DIRE_BANK_TINT
+    if mat not in DEFAULT_BANK_MATERIALS:
+        tint = (1.0, 1.0, 1.0)
     return colour * np.asarray(tint, np.float32), np.ones((H, W), bool)
 
 

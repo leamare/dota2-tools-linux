@@ -10,8 +10,9 @@ orientations, material sets, paths, transitions and heights stay unchanged.
 
 Options (settings.json, render.dire_base_paint): "from" (donor layer, default
 "dire_base"), "to" (default "defaultLayer"), "rect" ([x0, x1, y0, y1],
-default [5888, 6400, 5376, 6528] on dota, none elsewhere) and "feather"
-(world units at the north, east and south edges, default 96).
+default [5888, 6400, 5376, 6528]) and "feather" (world units at the north,
+east and south edges, default 96). The repair runs only where matching tile
+data and the known dark seam are present.
 """
 import re
 
@@ -102,17 +103,97 @@ def copy_paint(text, source, target, rect, feather):
     return text, changed
 
 
+def measured_seam(text, source, target, rect):
+    """Mean donor-minus-target grey difference at the known vertical seam.
+
+    None means the layers, tile data, or measured colour difference do not
+    match the defect this script repairs.
+    """
+    s_at, d_at = _layer(text, source), _layer(text, target)
+    dims = []
+    for at in (s_at, d_at):
+        dims.append((int(re.search(r'"gridWidth" "int" "(\d+)"', text[at:]).group(1)),
+                     int(re.search(r'"gridHeight" "int" "(\d+)"', text[at:]).group(1))))
+    if dims[0] != dims[1]:
+        return None
+    width, height = dims[0]
+    ox, oy = -width * 128, -height * 128
+    x0, x1, y0, y1 = (float(v) for v in rect)
+
+    def cells(at, name):
+        return _values(text, _array(text, at, name))
+
+    for name in ("cellsTileSet", "cellsVariationId", "cellsOrientation", "cellsHidden"):
+        sv, dv = cells(s_at, name), cells(d_at, name)
+        if len(sv) != width * height or len(dv) != width * height:
+            return None
+        for row in range(height):
+            y = oy + row * 128
+            if not y0 <= y <= y1:
+                continue
+            for col in range(width):
+                x = ox + col * 128
+                if x0 <= x <= x1 and sv[row * width + col] != dv[row * width + col]:
+                    return None
+    sw, sh = width * 8 + 1, height * 8 + 1
+    shv = _values(text, _array(text, s_at, "blendHeight"))
+    dhv = _values(text, _array(text, d_at, "blendHeight"))
+    if len(shv) != sw * sh or len(dhv) != sw * sh:
+        return None
+    col = round((x0 - ox) / 32)
+    if not 0 <= col < sw or abs(ox + col * 32 - x0) > 0.01:
+        return None
+    for row in range(sh):
+        y = oy + row * 32
+        if not y0 <= y <= y1:
+            continue
+        for seam_col in range(sw):
+            x = ox + seam_col * 32
+            if x0 <= x <= x1 and shv[row * sw + seam_col] != dhv[row * sw + seam_col]:
+                return None
+    differences = []
+    sv = _values(text, _array(text, s_at, "blendColor"))
+    dv = _values(text, _array(text, d_at, "blendColor"))
+    if len(sv) != sw * sh or len(dv) != sw * sh:
+        return None
+    for row in range(sh):
+        y = oy + row * 32
+        if not max(y0, 5888) <= y <= min(y1, 6272):
+            continue
+        i = row * sw + col
+        source_rgb = [int(v) for v in sv[i].split()[:3]]
+        target_rgb = [int(v) for v in dv[i].split()[:3]]
+        if len(source_rgb) != 3 or len(target_rgb) != 3:
+            return None
+        differences.append(sum(source_rgb) / 3 - sum(target_rgb) / 3)
+    if len(differences) < 8:
+        return None
+    delta = sum(differences) / len(differences)
+    return delta if delta >= 16 else None
+
+
 def run(ctx):
-    rect = ctx.options.get("rect", RECT if ctx.map == "dota" else None)
+    rect = ctx.options.get("rect", RECT)
     if rect is None:
         return
-    if not maprender.map_source(ctx.tools, ctx.addon, ctx.map):
+    src = maprender.map_source(ctx.tools, ctx.addon, ctx.map)
+    if not src:
         ctx.log(f"dire base paint: {ctx.map} has no source to rebuild")
         return
     source = ctx.options.get("from", "dire_base")
     target = ctx.options.get("to", "defaultLayer")
     feather = float(ctx.options.get("feather", 96))
     bounds = ",".join(f"{float(v):g}" for v in rect)
+    text = maprender.vmap_text(ctx.tools, src)
+    try:
+        delta = measured_seam(text, source, target, rect)
+    except (SystemExit, ValueError, AttributeError) as exc:
+        ctx.log(f"dire base paint: map does not match the known layer layout ({exc}); unchanged")
+        return
+    if delta is None:
+        ctx.log(f"dire base paint: no matching tile layout and dark seam at {bounds}; map unchanged")
+        return
+    ctx.log(f"dire base paint: measured seam {delta:.1f} grey levels")
 
     def edit(text):
         text, changed = copy_paint(text, source, target, rect, feather)
