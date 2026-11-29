@@ -84,6 +84,7 @@ The launcher's tabs:
 
 - **Addons:** pick an addon (and a map) and start the tools on it. Options: VConsole; opening the game's console in a terminal; hiding the launcher to the tray while the tools run. **New addon…** copies Dota's `addon_template` (or another addon) under a new name, the way Dota's own launcher does.
 - **Map renderer:** see below.
+- **Map Metadata:** export navigation, entities, camps, routes and grid images directly from a selected map.
 - **Proton:** the installed versions, which one is used, and installing more:
   - Steam's own builds and the Steam Linux Runtime are installed by Steam;
   - GE-Proton releases are downloaded from GitHub (checked against their sha512 sum).
@@ -101,6 +102,7 @@ dota2-tools new-addon FOLDER [--title NAME] [--map MAP] [--from ADDON]
 dota2-tools proton [list | use NAME | install [NAME|APPID] | install-ge [TAG] | remove NAME | runtime]
 dota2-tools vconsole [--port 29000] [--terminal]
 dota2-tools builds [list | refresh | import FILE | download BUILD | commands BUILD | use BUILD | reset | delete BUILD]
+dota2-tools metadata --map MAP [--addon NAME] [--out DIR]
 dota2-tools render maps | prepare | auto | stitch | tiles ...
 ```
 
@@ -120,6 +122,18 @@ Switching builds:
 
 - **Make active** makes the launcher start that build instead of the tools folder. A Source 1 build starts its game (`dota.exe -console`).
 - **Reset to latest** goes back to the tools folder: the latest build, Steam's, linked from your native install.
+
+## Map Metadata
+
+The **Map Metadata** tab exports a base-game or addon map without launching Dota or deploying a custom game. It reads the compiled entity lumps, navigation grid, world meshes and logical river-flow paths. The default output is `~/Pictures/dota2-map-metadata/<addon-or-dota>/<map>`; the CLI equivalent is:
+
+```
+dota2-tools metadata --map dota --out ~/Pictures/dota2-map-metadata/dota/dota
+```
+
+The folder contains `data/` (world bounds, blocked 64-unit navigation cells, terrain elevation, no-ward polygons, entities, creep routes and river flow), `mapdata_converted.json`, `metadata.json`, and `img/` (`gridnav.png`, `elevation.png`, `tree_elevation.png`, `ent_fow_blocker_node.png`, `tools_no_wards.png` and the stitched `map_data.png`). Other maps use their native GNV dimensions. The standard Dota GNV is placed on the legacy exporter's 327×327 canvas at identical world coordinates; cropped native bounds and blocked padding are recorded in `metadata.json`. Terrain-only variants that have no GNV of their own use the base Dota grid and record that source.
+
+Neutral camps include the map's spawn-type range, forced subtype, batch limit, upgrade count and upgrade flag. Building stats come from each entity's `MapUnitName`, reading custom unit KeyValues before the base definitions; runtime modifiers and neutral upgrade timing are not inferred. Modern filler buildings use the legacy `npc_dota_filler` class. Named player-start markers supplement the second Roshan and Tormentor positions, with duplicate locations removed; the 670 addon's wizard placeholder counts as its Roshan position. Landmark auras include only trigger names containing `_aura`. River flow uses logical water path nodes (move-speed type 1, NPC type 0), not decorative meshes or other speed zones. Every brush hull and terrain mesh is read. Dota terrain variants (`dota_ti10`, `dota_journey`) use base Dota navigation and elevation so terrain-specific decorations cannot change gameplay metadata. Elevation takes the median of five probes per cell (centre plus four points 16 units away), then applies the original custom game's 0.75 fractional-height threshold. Cells take a different level only when at least five of eight neighbours agree on it, tiny enclosed depressions at least two levels below their surroundings take the dominant border level, and enclosed gaps plus narrow edge gaps (5×5 morphological closing) are nearest-filled. Large basins, rivers and exterior sentinels stay intact. Missing navigation or mesh data is reported in `metadata.json`.
 
 ## Map renderer
 
@@ -147,6 +161,8 @@ The outputs:
 - `dire_lava_corner` joins the Dire base's two lava channels round its corner on maps with the exact known channel geometry, with a rim of crust and dark rock fading into the ground;
 - `fountain` finds and hides lotus-pool ambient-water references in map and entity resources, which otherwise draw as a cyan blot at mid in a top-down render;
 - `riverbed` puts mid's stray Radiant riverbed tile on the Dire riverbed material only when its tile, material set, visibility and neighbours match the known defect, leaving its stairs Radiant;
+- `river_paint` measures each custom terrain's dominant riverbed layer and restores it in mid and the Roshan approach, without hardcoded texture names or material replacement. Feathered edges and height guards limit the edit; only isolated dark vertex-tint outliers next to clean riverbed are lifted. Default Dota's broader mid paint stays intact;
+- `building_skins` selects Dire's north-gate and north-outpost material groups and Radiant's south-gate and south-outpost group through guarded per-entity edits, without replacing shared models or materials;
 - `dire_base_paint` copies lighter ground paint across the Dire base's layer seam only after matching its tile layout and measuring the dark seam, feathering outer edges without moving tiles, trees or props;
 - `dire_base_tiles` (not on by default) draws the Dire base from one tile grid layer, removing the seam left of the fountain; it also changes that area's trees and props.
 
