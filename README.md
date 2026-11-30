@@ -102,7 +102,7 @@ dota2-tools new-addon FOLDER [--title NAME] [--map MAP] [--from ADDON]
 dota2-tools proton [list | use NAME | install [NAME|APPID] | install-ge [TAG] | remove NAME | runtime]
 dota2-tools vconsole [--port 29000] [--terminal]
 dota2-tools builds [list | refresh | import FILE | download BUILD | commands BUILD | use BUILD | reset | delete BUILD]
-dota2-tools metadata --map MAP [--addon NAME] [--out DIR]
+dota2-tools metadata --map MAP [--addon NAME] [--out DIR] [--grid UNITS]
 dota2-tools render maps | prepare | auto | stitch | tiles ...
 ```
 
@@ -132,6 +132,8 @@ dota2-tools metadata --map dota --out ~/Pictures/dota2-map-metadata/dota/dota
 ```
 
 The folder contains `data/` (world bounds, blocked 64-unit navigation cells, terrain elevation, no-ward polygons, entities, creep routes and river flow), `mapdata_converted.json`, `metadata.json`, and `img/` (`gridnav.png`, `elevation.png`, `tree_elevation.png`, `ent_fow_blocker_node.png`, `tools_no_wards.png` and the stitched `map_data.png`). Other maps use their native GNV dimensions. The standard Dota GNV is placed on the legacy exporter's 327×327 canvas at identical world coordinates; cropped native bounds and blocked padding are recorded in `metadata.json`. Terrain-only variants that have no GNV of their own use the base Dota grid and record that source.
+
+**Grid size** (CLI `--grid UNITS`) exports at another cell size, a power-of-two step from the map's navigation grid: 256, 128, 64 (native on Dota maps), 32 or 16 units. The canvas keeps its origin. Finer cells copy the navigation cell they lie in; a coarser cell is passable where at least half of what it covers is, with the far edges padded by blocked cells. Elevation, no-ward areas and the pictures are sampled at the chosen size, with the elevation probes and repair sizes scaled to match. The native size gives exactly the default export. 16-unit exports need about 1.5 GB of memory.
 
 Neutral camps include the map's spawn-type range, forced subtype, batch limit, upgrade count and upgrade flag. Building stats come from each entity's `MapUnitName`, reading custom unit KeyValues before the base definitions; runtime modifiers and neutral upgrade timing are not inferred. Modern filler buildings use the legacy `npc_dota_filler` class. Named player-start markers supplement the second Roshan and Tormentor positions, with duplicate locations removed; the 670 addon's wizard placeholder counts as its Roshan position. Landmark auras include only trigger names containing `_aura`. River flow uses logical water path nodes (move-speed type 1, NPC type 0), not decorative meshes or other speed zones. Every brush hull and terrain mesh is read. Dota terrain variants (`dota_ti10`, `dota_journey`) use base Dota navigation and elevation so terrain-specific decorations cannot change gameplay metadata. Elevation takes the median of five probes per cell (centre plus four points 16 units away), then applies the original custom game's 0.75 fractional-height threshold. Cells take a different level only when at least five of eight neighbours agree on it, tiny enclosed depressions at least two levels below their surroundings take the dominant border level, and enclosed gaps plus narrow edge gaps (5×5 morphological closing) are nearest-filled. Large basins, rivers and exterior sentinels stay intact. Missing navigation or mesh data is reported in `metadata.json`.
 

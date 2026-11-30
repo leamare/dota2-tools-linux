@@ -11,7 +11,7 @@
                        | download BUILD [--username NAME] [--qr | --client] | commands BUILD
                        | use BUILD | reset | delete BUILD]
     dota2-tools new-addon FOLDER [--title NAME] [--map MAP] [--from ADDON] [--from-map MAP]
-    dota2-tools metadata --map MAP [--addon NAME] [--out DIR]
+    dota2-tools metadata --map MAP [--addon NAME] [--out DIR] [--grid UNITS]
     dota2-tools render maps [--addon NAME]
     dota2-tools render auto --map MAP [--addon NAME]      prepare, export in a hidden SFM, stitch
     dota2-tools render prepare --map MAP [--addon NAME] [--frames DIR] [--rect X0 X1 Y0 Y1]
@@ -240,7 +240,7 @@ def cmd_metadata(tools, args):
     if not args.map:
         raise SystemExit("--map MAP")
     out = args.out or str(Path.home() / "Pictures" / "dota2-map-metadata" / (args.addon or "dota") / args.map)
-    mapmetadata.export(tools, args.addon or "", args.map, out)
+    mapmetadata.export(tools, args.addon or "", args.map, out, cell=args.grid)
     return 0
 
 
@@ -306,6 +306,8 @@ def main(argv=None):
     p.add_argument("--addon", help="the addon whose map to export (none: the base game's maps)")
     p.add_argument("--map", required=True)
     p.add_argument("--out", help="output folder (default: ~/Pictures/dota2-map-metadata/ADDON/MAP)")
+    p.add_argument("--grid", type=float, help="cell size in units, a power-of-two step from the map's "
+                                              "navigation grid (default: its own, 64 on Dota maps)")
     p = sub.add_parser("render", help="top-down map pictures through Source Filmmaker")
     p.add_argument("what", choices=["maps", "prepare", "auto", "stitch", "tiles"])
     p.add_argument("--picture", help="tiles: the picture to cut (a full picture)")

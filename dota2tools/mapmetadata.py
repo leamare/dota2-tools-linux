@@ -141,6 +141,37 @@ def worlddata(grid):
     }
 
 
+GRID_STEPS = (256, 128, 64, 32, 16)
+
+
+def resample(grid, cell=None):
+    """The navigation grid at another cell size, a power-of-two step from its
+    own (None: unchanged). Finer cells copy the cell they lie in; a coarser
+    cell is passable where at least half of what it covers is, and the far
+    edges are padded with blocked cells to whole coarse cells. The canvas's
+    origin stays where it is."""
+    if not cell or float(cell) == grid["cell"]:
+        return grid
+    cell = float(cell)
+    ratio = grid["cell"] / cell
+    step = round(ratio if ratio >= 1 else 1 / ratio)
+    if step < 2 or abs((ratio if ratio >= 1 else 1 / ratio) - step) > 1e-6 or step & (step - 1):
+        raise SystemExit(f"grid size {cell:g}: not a power-of-two step from the map's {grid['cell']:g}-unit grid")
+    cells = grid["cells"]
+    if ratio > 1:
+        cells = np.repeat(np.repeat(cells, step, 0), step, 1)
+    else:
+        ny, nx = -(-grid["ny"] // step) * step, -(-grid["nx"] // step) * step
+        padded = np.zeros((ny, nx), np.uint8)
+        padded[:grid["ny"], :grid["nx"]] = cells & 1
+        passable = padded.reshape(ny // step, step, nx // step, step).mean(axis=(1, 3)) >= 0.5
+        cells = passable.astype(np.uint8)
+    ny, nx = cells.shape
+    return {**grid, "cell": cell, "nx": nx, "ny": ny,
+            "x1": grid["x0"] + nx * cell, "y1": grid["y0"] + ny * cell, "cells": cells,
+            "navigationCell": grid["cell"]}
+
+
 def world_points(grid):
     x = grid["x0"] + (np.arange(grid["nx"], dtype=np.float64) + 0.5) * grid["cell"]
     y = grid["y0"] + (np.arange(grid["ny"], dtype=np.float64) + 0.5) * grid["cell"]
@@ -226,7 +257,7 @@ def no_ward_mask(grid, polygons):
     return mask
 
 
-def repair_elevation_levels(levels, log=print):
+def repair_elevation_levels(levels, log=print, scale=1.0):
     """Regularize sampling artefacts without redrawing elevation regions.
 
     A cell takes a different level when at least five of its eight neighbours
@@ -266,10 +297,10 @@ def repair_elevation_levels(levels, log=print):
         for index in range(1, _count):
             component = components == index
             area = int(component.sum())
-            if not 9 <= area <= 64:
+            if not 9 * scale * scale <= area <= 64 * scale * scale:
                 continue
             rows, columns = np.where(component)
-            if np.ptp(rows) >= 10 or np.ptp(columns) >= 10:
+            if np.ptp(rows) >= 10 * scale or np.ptp(columns) >= 10 * scale:
                 continue
             ring = (cv2.dilate(component.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~component
             around = source[ring]
@@ -317,7 +348,10 @@ def elevation(tools, addon, map_name, grid, log=print):
                 if "/blends/" in material and "lava" not in material.lower():
                     candidates.append(item)
     base_x, base_y = world_points(grid)
-    probes = ((0, 0), (-16, 0), (16, 0), (0, -16), (0, 16))
+    # 16 units at the navigation grid's own size, scaled with resampled cells.
+    scale = grid["cell"] / grid.get("navigationCell", grid["cell"])
+    q = 16.0 * scale
+    probes = ((0, 0), (-q, 0), (q, 0), (0, -q), (0, q))
     xs = [base_x + dx for dx, _dy in probes]
     ys = [base_y + dy for _dx, dy in probes]
 
@@ -386,7 +420,8 @@ def elevation(tools, addon, map_name, grid, log=print):
             assert np.array_equal(heights[~missing], measured[~missing])
     levels = np.where(np.isfinite(heights),
                       quantize_elevation(np.nan_to_num(heights, nan=0.0)), -128).astype(int)
-    return repair_elevation_levels(levels, log)
+    # The repair's sizes are in the navigation grid's own cells.
+    return repair_elevation_levels(levels, log, scale=1.0 / scale)
 
 
 def entity_unit(entity, units):
@@ -688,7 +723,9 @@ def save_images(out, grid, elevation_data, no_wards, entities):
     stitched.save(img / "map_data.png")
 
 
-def export(tools, addon, map_name, out, log=print):
+def export(tools, addon, map_name, out, log=print, cell=None):
+    """cell: the grid's cell size in units, a power-of-two step from the
+    map's navigation grid (None: the navigation grid's own)."""
     out = Path(out).expanduser().resolve()
     data_dir = out / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -696,7 +733,7 @@ def export(tools, addon, map_name, out, log=print):
     entities = mapinfo.entities(tools, addon, map_name)
     if not entities:
         raise SystemExit(f"{map_name}: no compiled entities found")
-    grid = gridnav(tools, addon, map_name)
+    grid = resample(gridnav(tools, addon, map_name), cell)
     cells = grid["cells"]
     xs, ys = world_points(grid)
     xx, yy = np.meshgrid(xs, ys)
@@ -752,6 +789,12 @@ def export(tools, addon, map_name, out, log=print):
     }
     if "nativeGrid" in grid:
         manifest["nativeGrid"] = grid["nativeGrid"]
+    if "navigationCell" in grid:
+        manifest["navigationCell"] = grid["navigationCell"]
+        manifest["notes"].append(
+            f"Resampled from the {grid['navigationCell']:g}-unit navigation grid to {grid['cell']:g}-unit cells: "
+            "finer cells copy the navigation cell they lie in, coarser cells are passable where at least half "
+            "of what they cover is. Elevation and no-ward areas are sampled at the new size.")
     if grid["source"] is None:
         manifest["notes"].append("No GNV was available; grid bounds came from map bounds and navigation is empty.")
     write("metadata.json", manifest, out)

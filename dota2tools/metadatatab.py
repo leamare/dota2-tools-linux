@@ -30,6 +30,14 @@ class MetadataTab(QtWidgets.QWidget):
         self.c_map = QtWidgets.QComboBox()
         self.c_map.setEditable(True)
         form.addRow("Map", self.c_map)
+        self.c_grid = QtWidgets.QComboBox()
+        for size in mapmetadata.GRID_STEPS:
+            self.c_grid.addItem(f"{size} units (native)" if size == 64 else f"{size} units", None if size == 64 else size)
+        self.c_grid.setCurrentIndex(mapmetadata.GRID_STEPS.index(64))
+        self.c_grid.setToolTip("Cell size of the exported grids (navigation, elevation, no-ward areas, pictures). "
+                               "Native is the map's own navigation grid; finer cells copy the navigation cell "
+                               "they lie in, coarser ones are passable where at least half of what they cover is.")
+        form.addRow("Grid size", self.c_grid)
         layout.addWidget(group)
 
         group = QtWidgets.QGroupBox("Output")
@@ -78,10 +86,11 @@ class MetadataTab(QtWidgets.QWidget):
 
     def export(self):
         map_name, out = self.c_map.currentText().strip(), self.e_out.text().strip()
+        cell = self.c_grid.currentData()
         if not map_name or not out:
             QtWidgets.QMessageBox.warning(self, "Map Metadata", "Choose a map and an output folder.")
             return
         self.app.work(
-            lambda: mapmetadata.export(self.app.tools, self.addon(), map_name, out, self.app.say),
+            lambda: mapmetadata.export(self.app.tools, self.addon(), map_name, out, self.app.say, cell=cell),
             lambda result: result and self.app.log(f"done: map metadata in {result}"),
             notify=f"Map Metadata export of {map_name}")
