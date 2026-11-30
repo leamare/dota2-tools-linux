@@ -39,14 +39,15 @@ class MetadataTab(QtWidgets.QWidget):
                                "they lie in, coarser ones are passable where at least half of what they cover is.")
         form.addRow("Grid size", self.c_grid)
         self.c_neutrals = QtWidgets.QComboBox()
-        self.c_neutrals.addItem("Auto (binary for base maps, inject for addons)", "auto")
+        self.c_neutrals.addItem("Auto (inject script and observe live spawns)", "auto")
         self.c_neutrals.addItem("Off", "off")
         self.c_neutrals.addItem("Based on Windows server binary", "binary")
         self.c_neutrals.addItem("Inject script and observe live spawns", "inject")
-        self.c_neutrals.setToolTip("Auto reads base maps from the Windows server binary and observes addons live. "
-                                   "Binary reads stock camp rosters offline. Injection runs the selected addon "
-                                   "in a temporary shadow addon on a hidden display and records its actual neutral spawns; "
-                                   "the selected addon is not modified.")
+        self.c_neutrals.setToolTip("Auto and Inject spawn every camp group and difficulty in a temporary addon on "
+                                   "a hidden display and record the exact units: a base map runs itself there, an "
+                                   "addon's is replaced by stock Dota's. Steam must be running. Binary reads the "
+                                   "stock camp rosters from the Windows server binary offline. The selected addon "
+                                   "is never run or modified.")
         form.addRow("Inject neutral groups", self.c_neutrals)
         layout.addWidget(group)
 

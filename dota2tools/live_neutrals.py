@@ -117,21 +117,25 @@ end
 '''
 
 
-def capture_compositions(tools, dimensions, log=print, timeout=900):
-    """Every map-declared group and difficulty, in a stock shadow addon."""
+def capture_compositions(tools, dimensions, log=print, timeout=900, map_name="dota"):
+    """Every map-declared group and difficulty, in a stock shadow addon that
+    runs the base game's map `map_name` (its package linked in)."""
     groups, difficulties = dimensions
+    package = tools.root / "game" / "dota" / "maps" / f"{map_name}.vpk"
+    if not package.exists():
+        raise ValueError(f"no base-game map {map_name} to capture on ({package})")
     source = tools.root / "game" / "dota_addons" / "dota2tools_controlled_capture_source"
     if source.exists():
         raise ValueError(f"temporary addon already exists: {source}")
     (source / "scripts/vscripts").mkdir(parents=True)
     (source / "maps").mkdir()
-    (source / "maps/dota.vpk").symlink_to(tools.root / "game/dota/maps/dota.vpk")
-    (source / "addoninfo.txt").write_text('"AddonInfo"\n{\n "IsPlayable" "1"\n "maps" "dota"\n}\n')
+    (source / "maps" / package.name).symlink_to(package)
+    (source / "addoninfo.txt").write_text(f'"AddonInfo"\n{{\n "IsPlayable" "1"\n "maps" "{map_name}"\n}}\n')
     (source / "scripts/vscripts/addon_game_mode.lua").write_text("function Activate()\nend\n")
     script = (f"DOTA2TOOLS_GROUP_COUNT = {groups}\n"
               f"DOTA2TOOLS_DIFFICULTY_COUNT = {difficulties}\n" + PROBE_SCRIPT)
     try:
-        records = capture(tools, source.name, "dota", log, timeout, script)
+        records = capture(tools, source.name, map_name, log, timeout, script)
         compositions = [None] + [[None] * difficulties for _ in range(groups)]
         received = set()
         for record in records:

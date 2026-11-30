@@ -36,10 +36,10 @@ Each camp includes its spawn-type range, forced subtype, batch limit, upgrade co
 
 | Mode | Behavior |
 |---|---|
-| `auto` | `binary` for base maps, `inject` for addons. |
+| `auto` | The default: `inject`, for base maps and addons. |
 | `off` | No composition export. |
 | `binary` | Read the active Windows `game/dota/bin/win64/server.dll`. |
-| `inject` | Enumerate native groups in a temporary stock addon. |
+| `inject` | Enumerate native groups in a temporary addon: a base map's own package, or stock `dota` for an addon. |
 
 Both enabled modes add `dota_creep_groups.compositions`. The outer array uses one-based spawn-group IDs; index zero is null. The inner array uses zero-based difficulty. Each entry maps exact unit classnames to counts. A valid empty combination is `{}`.
 
@@ -57,7 +57,7 @@ Injection creates one `npc_dota_neutral_spawner` for every requested group/diffi
 
 Hero selection, VConsole reporting and exit are automatic. Headless Gamescope and `-nosound` keep the process invisible and silent without changing settings. Temporary addons and processes are removed afterward.
 
-Capture uses a stock shadow addon. It neither runs nor modifies the selected addon's map, units or scripts, so custom unit overrides cannot leak into native compositions. Custom addon-authored spawning outside the native table is not inferred. Random observed batches are not exported as compositions.
+Capture uses a temporary shadow addon with the base map's own package linked in (stock `dota` for an addon's map). It neither runs nor modifies the selected addon's map, units or scripts, so custom unit overrides cannot leak into native compositions. Custom addon-authored spawning outside the native table is not inferred. Random observed batches are not exported as compositions.
 
 ## Entity and building details
 

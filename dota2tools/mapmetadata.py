@@ -756,14 +756,13 @@ def save_images(out, grid, elevation_data, no_wards, entities):
 def export(tools, addon, map_name, out, log=print, cell=None, neutrals="auto"):
     """cell: the grid's cell size in units, a power-of-two step from the
     map's navigation grid (None: the navigation grid's own). neutrals:
-    auto (binary for base maps, inject for addons), off, binary (Windows
-    server table), or inject (enumerate native groups in a live game)."""
+    auto (the default, inject for base maps and addons alike), inject
+    (enumerate native groups in a live game in a temporary stock addon),
+    off, or binary (Windows server table)."""
     if neutrals not in ("auto", "off", "binary", "inject"):
         raise ValueError("neutral composition mode must be auto, off, binary or inject")
-    if neutrals == "inject" and not addon:
-        raise ValueError("live neutral capture needs an addon; use binary for a base-game map")
     if neutrals == "auto":
-        neutrals = "inject" if addon else "binary"
+        neutrals = "inject"
     out = Path(out).expanduser().resolve()
     data_dir = out / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -807,7 +806,10 @@ def export(tools, addon, map_name, out, log=print, cell=None, neutrals="auto"):
     dota_creep_groups = creep_groups(tools, addon, map_name, neutral_shape) if neutrals == "binary" else None
     if neutrals == "inject":
         from . import live_neutrals
-        dota_creep_groups = {"compositions": live_neutrals.capture_compositions(tools, neutral_shape, log=log)}
+        # A base map runs itself in the temporary addon; an addon's map is
+        # replaced by stock Dota's (its own units and scripts stay out).
+        dota_creep_groups = {"compositions": live_neutrals.capture_compositions(
+            tools, neutral_shape, log=log, map_name="dota" if addon else map_name)}
     extra = {"dota_creep_groups": dota_creep_groups} if dota_creep_groups else {}
     converted = converted_mapdata(groups, stats, camp_polygons)
     converted["data"].update(extra)
