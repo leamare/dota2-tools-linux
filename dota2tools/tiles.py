@@ -3,9 +3,8 @@
 The interactive map shows a square picture through zoom levels of 256 px
 tiles: level N-1 is the picture itself (padded to a multiple of the tile),
 each level below half the one above, down to 1280 px (five levels for a
-20480 px picture): <folder>/<level>/tile_<x>_<y>.<ext>. Its own tiles are
-JPEG at quality 25 (docs/05-mapimage.md); its tile URL ends in .jpg, so
-WebP and PNG tiles need that changed in the map's code.
+20480 px picture): <folder>/<level>/tile_<x>_<y>.<ext>. Its tile URL ends
+in .jpg, so WebP and PNG tiles need that changed in the map's code.
 """
 import math
 import os
@@ -13,21 +12,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 FORMATS = ("jpg", "webp", "png")
-# jpg: the live map's. webp 30: smaller than JPEG 25 and sharper (measured on the map:
-# 230 KB, 30.1 dB against 257 KB, 29.4 dB).
-DEFAULT_QUALITY = {"jpg": 25, "webp": 30, "png": 0}
+DEFAULT_QUALITY = {"jpg": 91, "webp": 91, "png": 0}
 
 
 def save_web(img, path, fmt, quality=None):
-    """`img` as a web picture: JPEG progressive and optimised (4:2:0), WebP
-    at the slowest, smallest setting, PNG optimised. `path` without its
-    extension; returns the path written."""
+    """`img` as a web picture: JPEG progressive and optimised, with full
+    chroma resolution at high quality; WebP at the slowest, smallest setting;
+    PNG optimised. `path` without its extension; returns the path written."""
     fmt = fmt.lower().replace("jpeg", "jpg")
     q = DEFAULT_QUALITY[fmt] if quality in (None, "", 0) and fmt != "png" else quality
     path = Path(str(path) + "." + fmt)
     img = img.convert("RGB")
     if fmt == "jpg":
-        img.save(path, "JPEG", quality=int(q), optimize=True, progressive=True, subsampling=2)
+        img.save(path, "JPEG", quality=int(q), optimize=True, progressive=True,
+                 subsampling=0 if int(q) >= 90 else 2)
     elif fmt == "webp":
         img.save(path, "WEBP", quality=int(q), method=6)
     elif fmt == "png":

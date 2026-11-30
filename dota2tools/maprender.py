@@ -15,7 +15,8 @@ Steps (the launcher's Map renderer window does all but the SFM clicks):
      the base game's maps; the pre-run scripts (render.prerun in the settings,
      default builtin:flies, builtin:tools_materials, builtin:edge_trees,
      builtin:corners, builtin:lava, builtin:dire_lava_corner, builtin:fountain,
-     builtin:riverbed, builtin:dire_base_paint) write and compile
+     builtin:riverbed, builtin:river_paint, builtin:building_skins,
+     builtin:dire_base_paint) write and compile
      material overrides and models into it; the session, with those models in
      its scene, goes to its elements/sessions.
   2. launch the tools on the render addon, Tools -> Source Filmmaker, File ->
@@ -27,6 +28,7 @@ A pre-run script is a Python file with run(ctx) (see prerun/corners.py):
 ctx.write(rel, text), ctx.copy(src, rel), ctx.dota_texture(vtex, rel) (one
 of the game's own textures as an image), ctx.override_material(vmat, changes)
 and ctx.compile(rels) work in the render addon's content folder;
+ctx.edit_resource(rel, edit) composes a structured compiled-resource edit;
 ctx.add_model(vmdl) puts one of its models into the session; ctx.options is the settings' render.<name>
 dict; ctx.addon, ctx.map, ctx.render_addon, ctx.tools, ctx.log(text).
 """
@@ -293,6 +295,7 @@ class Context:
         self.options, self.log = options, log
         self.models = []
         self.map_edits = {}
+        self.map_transforms = []
         self.map_renames = []
         self.source_edits = []
 
@@ -308,6 +311,14 @@ class Context:
     def edit_map(self, rel, replacements):
         """Byte replacements applied to the render-only copy of a map resource."""
         self.map_edits.setdefault(rel, []).extend(replacements)
+
+    def edit_resource(self, rel, edit):
+        """A structured edit of one compiled resource, after its byte edits.
+
+        edit(current bytes) returns new bytes. Unlike a whole-resource byte
+        replacement, this composes with another script's earlier edit.
+        """
+        self.map_transforms.append((rel, edit))
 
     def rename_in_map(self, rel, old, new):
         """A same-length string (a material's name, say) replaced everywhere
@@ -676,6 +687,22 @@ def prepare(tools, addon, map_name, frames_dir, rect=None, log=print, progress=n
         # Transform the original compressed resource before applying other
         # scripts' plain byte replacements to the result.
         map_edits[rel] = [(data, mapinfo.resource_replace_strings(data, pairs))] + map_edits.get(rel, [])
+    transforms = {}
+    for ctx in contexts:
+        for rel, edit in ctx.map_transforms:
+            transforms.setdefault(rel, []).append(edit)
+    for rel, edits in transforms.items():
+        data = core.vpk_read(source, rel)
+        if data is None:
+            raise SystemExit(f"{rel}: not in {source}")
+        current = data
+        for old, new in map_edits.get(rel, []):
+            if old not in current:
+                raise ValueError(f"{old!r} not found in {rel}")
+            current = current.replace(old, new)
+        for edit in edits:
+            current = edit(current)
+        map_edits[rel] = [(data, current)] if current != data else []
     session_map = map_name
     if map_edits:
         session_map = f"{map_name}_dota2tools"
