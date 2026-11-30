@@ -14,11 +14,20 @@ the corner's shapes and turns them on. With it in the pre-run list,
 builtin:lava joins the corner only when the map has the three expected
 channel face sets; without it, the lava is the map's.
 Its options live with the lava's (settings.json, render.lava): "rim" (the
-rim's width, default 160), "rim_crust" (the black crust's, 36), "rim_shade"
-(the rock's brightness, 0.8), "shelf_fade" (72), "shelf_top" (120),
-"shelf_seam" (24), "fall" and "fall_floor" (the lava's darkening to its
-outer edge, 160 and 0.12), "stone_rise", "stone_fall" (its darkening
-toward stones, 48 and 120), "join_light" (0.35), "join_soft" (256).
+rim's width, default 160), "rim_dark" (how far its black crust clears, 96),
+"rim_fade_from" (where its rock starts fading into the ground, 16),
+"rim_fall" (the lava's darkening to the arc and the eastern gaps, 160),
+"rim_ref" (lava brighter than this is held to it toward that edge, 80),
+"rim_shade" (the rock's brightness, 0.8; 1 on other terrains, whose rim is
+lit as the corner's ground), "rim_crust" (the shelf's black crust, 20),
+"shelf_fade" (72), "shelf_top" (120), "shelf_seam" (24), "fall" and
+"fall_floor" (the lava's darkening to the shelf, 160 and 0.12),
+"stone_rise", "stone_fall" (its darkening toward stones, 48 and 120),
+"join_light" (0.35), "join_soft" (256), "bed_rise" (unpainted source bed
+this far over the ground beneath counts as lava, 8), "poke_rise" (the black
+corner's ground, and terrain islands in the lava, up to this far over the
+lava are covered by it, 64), "poke_level" (level terrain by the join up to
+this far over the lava is too, 12).
 """
 import math
 
@@ -85,13 +94,22 @@ def _bezier(p0, p1, p2, p3, n=48):
 # rocks, inside the bank's line (x, y); flat before it.
 DIRE_EDGE = ((7300, 7812),) + _bezier((7560, 7812), (7980, 7812), (8200, 7640), (8300, 7470)) \
     + _bezier((8300, 7470), (8380, 7330), (8560, 7300), (8700, 7290))[1:]
-# Gaps between the eastern bank's stones (x where the lava stops, y range).
+# Gaps between the eastern bank's stones where bright source flow paint fades.
+# Lava continues through them; an artificial ground rim here reads as a grey blob.
 DIRE_EAST_GAPS = ((8760, 5560, 5980), (8790, 6500, 6850))
-# Where the lava's outer edge shows (not under the stones): a rim of black
-# crust and dark rock fades into the ground there.
-DIRE_RIM = (((4900, 8200), (8760, 8200), (8760, 7250), (4900, 7250)),
-            ((8700, 6100), (9100, 6100), (9100, 5500), (8700, 5500)),
-            ((8700, 6900), (9100, 6900), (9100, 6450), (8700, 6450)))
+# Unpainted source bed in the eastern bank and around the fountain approach.
+# The original material is hidden, so excluding its zero-weight triangles would
+# leave clear-colour holes. Restore those triangles only; never grow onto ground.
+DIRE_SOURCE_FILL = (8000.0, 8706.0, 5600.0, 7200.0)
+# Where unpainted source bed standing over the ground beneath it (the base's
+# lower paths on some terrains) counts as lava too, east of the fountain.
+DIRE_SOURCE_BED = (7700.0, 8706.0, 5600.0, 7200.0)
+# Where the lava's northern and eastern outer edges show: black crust and
+# dark rock fade into the ground. Source fill keeps the bed beneath these
+# rims covered; the rim itself supplies the transition instead of a clear
+# colour patch or a hard lava edge.
+DIRE_RIM = (((4900, 8200), (9000, 8200), (9000, 7100), (4900, 7100)),
+            ((8700, 7100), (9100, 7100), (9100, 5500), (8700, 5500)))
 
 
 def _grid(extent, shape):
@@ -112,8 +130,9 @@ def dire_cut(ctx, extent, shape):
     line = np.interp(xx, ex, ey)
     inside = (xx >= ex[0]) & (xx <= ex[-1])
     cut = (yy[:, None] > line[None, :]) & inside[None, :]
-    # The eastern channel's outer bank between its stones: the lava stops
-    # short of the atlas's edge, so its rim has room to fade into the ground.
+    # Leave room for the ground rim in the eastern bank's stone gaps. The
+    # source fill still covers the bed up to this cut, so no unpainted source
+    # triangles are exposed underneath the transition.
     for (gx, gy0, gy1) in DIRE_EAST_GAPS:
         cut |= (xx[None, :] > gx) & (yy[:, None] >= gy0) & (yy[:, None] <= gy1)
     return cut
@@ -150,6 +169,47 @@ def dire_rim(ctx, extent, shape):
     return out
 
 
+def dire_source_fill(ctx, extent, shape):
+    """Cells where existing source bed counts as lava despite zero paint."""
+    if not enabled(ctx):
+        return None
+    xx, yy = _grid(extent, shape)
+    x0, x1, y0, y1 = DIRE_SOURCE_FILL
+    return ((xx >= x0) & (xx <= x1))[None, :] & ((yy >= y0) & (yy <= y1))[:, None]
+
+
+def dire_source_bed(ctx, extent, shape):
+    """Cells where source bed over the ground beneath counts as lava."""
+    if not enabled(ctx):
+        return None
+    xx, yy = _grid(extent, shape)
+    x0, x1, y0, y1 = DIRE_SOURCE_BED
+    return ((xx >= x0) & (xx <= x1))[None, :] & ((yy >= y0) & (yy <= y1))[:, None]
+
+
+def dire_source_fade(ctx, extent, shape):
+    """Weight where the replaced source face's bright flow paint must yield.
+
+    The eastern gaps retain the original face's bright flow paint. New lava
+    beside them is dark crust, so carrying that paint through the bake leaves
+    two bright blocks under the bank. Fade the paint, not the texture or mesh.
+    """
+    if not enabled(ctx):
+        return None
+    import numpy as np
+    xx, yy = _grid(extent, shape)
+    out = np.zeros(shape, np.float32)
+    for gx, gy0, gy1 in DIRE_EAST_GAPS:
+        x = np.minimum(np.clip((xx - (gx - 640.0)) / 128.0, 0, 1),
+                       np.clip((gx + 32.0 - xx) / 64.0, 0, 1))
+        y = np.minimum(np.clip((yy - (gy0 - 128.0)) / 128.0, 0, 1),
+                       np.clip((gy1 + 128.0 - yy) / 128.0, 0, 1))
+        x = x * x * (3 - 2 * x)
+        y = y * y * (3 - 2 * y)
+        out = np.maximum(out, y[:, None] * x[None, :])
+    return out
+
+
 def in_dire_lava(x, y, z=None):
     """A grass root inside Dota's manual lava coverage or northern channel."""
     import cv2
@@ -180,11 +240,37 @@ def dire_connection(ctx, extent, shape, rock=False, ground=False):
     return out
 
 
+def _corner_bake(ctx):
+    """The unchanged corner ground bake and its world extent."""
+    import numpy as np
+    if hasattr(ctx, "_lava_corner_bake"):
+        return ctx._lava_corner_bake
+    ctx._lava_corner_bake = None
+    path = ctx.content / "materials/dota2tools/corner_dire_ground.png"
+    found = mapinfo.black_corners(ctx.tools, ctx.addon, ctx.map)
+    if not path.exists() or not found or not found[1].get("dire"):
+        return None
+    from PIL import Image
+    with Image.open(path) as im:
+        atlas = np.ascontiguousarray(np.asarray(im.convert("RGB"), np.float32))
+    ids = np.unique(np.asarray(found[1]["dire"], np.int64).ravel())
+    points = np.asarray(found[2], np.float32)[ids]
+    extent = (float(points[:, 0].min()), float(points[:, 0].max()),
+              float(points[:, 1].min()), float(points[:, 1].max()))
+    ctx._lava_corner_bake = atlas, extent
+    return ctx._lava_corner_bake
+
+
 def corner_bank(ctx, extent, shape, ground=False):
     """The corner edge's rock or ground, tiled at atlas world positions.
 
-    Source layers cover the northern strips west of the corner mesh too. No
-    clamped atlas edges, stretched columns, or tile-dependent colour changes.
+    Both default and custom terrains use their own elevation-rock layer for
+    the rock stage and their flat ground layer for final ground. Custom final
+    ground samples the unchanged corner atlas to keep its exact texels and
+    offset: builtin:lava draws it as the corner model draws them (same lit
+    shader and tint), so no colour correction applies. Default Dota's,
+    drawn fullbright, takes DIRE_GROUND_TINT. The corner model itself is not
+    changed.
     """
     import cv2
     import numpy as np
@@ -213,6 +299,7 @@ def corner_bank(ctx, extent, shape, ground=False):
         ctx._lava_bank_layers = selected
     if not selected:
         return None
+    custom = any(bank_mat not in DEFAULT_BANK_MATERIALS for bank_mat, _layer in selected)
     mat, layer = selected[0 if ground else 1]
     m = mapinfo.material(ctx.tools, ctx.addon, ctx.map, mat)
     if not m or f"g_tColor{layer}" not in m["textures"]:
@@ -237,7 +324,23 @@ def corner_bank(ctx, extent, shape, ground=False):
     tint = DIRE_GROUND_TINT if ground else DIRE_BANK_TINT
     if mat not in DEFAULT_BANK_MATERIALS:
         tint = (1.0, 1.0, 1.0)
-    return colour * np.asarray(tint, np.float32), np.ones((H, W), bool)
+    colour = colour * np.asarray(tint, np.float32)
+    if custom:
+        ctx._lava_custom_ground = True
+        if ground:
+            baked = _corner_bake(ctx)
+            if baked is not None:
+                atlas, (ax0, ax1, ay0, ay1) = baked
+                ah, aw = atlas.shape[:2]
+                au = (X - ax0) / (ax1 - ax0) * (aw - 1)
+                av = (ay1 - Y) / (ay1 - ay0) * (ah - 1)
+                sampled = cv2.remap(atlas, au.astype(np.float32), av.astype(np.float32),
+                                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                edge = np.minimum(np.minimum(X - ax0, ax1 - X), np.minimum(Y - ay0, ay1 - Y))
+                blend = np.clip(edge / 64.0, 0, 1)
+                blend = blend * blend * (3 - 2 * blend)
+                colour = colour * (1 - blend[:, :, None]) + sampled * blend[:, :, None]
+    return colour, np.ones((H, W), bool)
 
 
 def run(ctx):

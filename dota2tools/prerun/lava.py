@@ -32,7 +32,9 @@ neighbouring atlas tiles share, default 224, at least twice feather plus 32),
 "feather" (alpha fade at the north/north-east outer
 edge, default 16), "bridge" (morphological close radius to fill gaps between
 nearby lava, default 512), "extend" (grow past the closed silhouette toward
-stones, default 128), "max_rise" (ground this far above the nearest lava still
+stones, default 128), "source_extend" (outward growth of the source channels
+when the manual Dire join is active, default 0; its explicit join still fills
+and extends the corner), "max_rise" (ground this far above the nearest lava still
 accepts growth; taller stones stop it, default 128), "paint_min" (source blend
 weight counted as lava, default 0.1), "under_props" (how far grown lava reaches
 under stones and raised ground, default 48), "prop_rise" (how much higher than
@@ -210,39 +212,64 @@ def grow_coverage(cov, cell, bridge, extend, allowed=None):
     return out
 
 
-def ground_height(ctx, extent, shape):
-    """Terrain and black-corner height, excluding stone props and plants.
-    New lava clears this base but can remain below the props that occlude it."""
+def _ground_meshes(ctx, black):
+    """World meshes on the terrain's blends (black=False) or on the black
+    corner's material (black=True)."""
     import re
-    from dota2tools import lightbake
     models = mapinfo.world_models(ctx.tools, ctx.addon, ctx.map)
-    ground = []
+    out = []
     for rel, P, tris in mapinfo.world_meshes(ctx.tools, ctx.addon, ctx.map):
         names = set(re.findall(rb"(?:materials|maps)/[\w/\-.]+\.vmat", models.get(rel, b"")))
-        if any(n == b"materials/dev/black.vmat" or b"/blends/" in n for n in names):
-            ground.append((rel, P, tris))
+        if black and b"materials/dev/black.vmat" in names:
+            out.append((rel, P, tris))
+        elif not black and any(b"/blends/" in n for n in names):
+            out.append((rel, P, tris))
+    return out
+
+
+def ground_height(ctx, extent, shape, black=None):
+    """Terrain and black-corner height, excluding stone props and plants.
+    New lava clears this base but can remain below the props that occlude it.
+    black=True: the black corner alone; black=False: the terrain alone."""
+    from dota2tools import lightbake
+    ground = (_ground_meshes(ctx, False) if black is not True else []) + \
+        (_ground_meshes(ctx, True) if black is not False else [])
     if not ground:
         return None
     Z, _ = lightbake.height_field(ground, extent, (extent[1] - extent[0]) / shape[1])
+    if Z.shape != tuple(shape):
+        import cv2
+        Z = cv2.resize(Z, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
     return Z
 
 
-def mesh_from_coverage(cov, Z, x0, x1, y0, y1):
+def mesh_from_coverage(cov, Z, x0, x1, y0, y1, top=False, normals=None, heights=None):
     """A grid mesh over cells where cov is set. Z is the height field (filled).
+    top: each corner at the highest of its covered cells (the mean otherwise),
+    so the mesh's edge never dips under the higher ground it meets. normals:
+    per-corner normals ((H+1, W+1, 3)), else straight up. heights: per-corner
+    heights ((H+1, W+1); NaN: from Z) instead.
     Returns (positions, normals, triangles)."""
     import numpy as np
     H, W = cov.shape
     dx, dy = (x1 - x0) / W, (y1 - y0) / H
-    # Corner heights: mean of the up-to-4 cells that touch the corner.
+    # Corner heights: mean (or highest) of the up-to-4 cells that touch the corner.
     Zh = np.where(np.isfinite(Z), Z, 0.0).astype(np.float32)
     weigh = (cov > 0).astype(np.float32)
     # pad so corners are (H+1, W+1)
     acc = np.zeros((H + 1, W + 1), np.float32)
     wt = np.zeros((H + 1, W + 1), np.float32)
+    high = np.full((H + 1, W + 1), -np.inf, np.float32)
     for di, dj in ((0, 0), (0, 1), (1, 0), (1, 1)):
         acc[di:di + H, dj:dj + W] += Zh * weigh
         wt[di:di + H, dj:dj + W] += weigh
+        high[di:di + H, dj:dj + W] = np.maximum(high[di:di + H, dj:dj + W],
+                                                np.where(weigh > 0, Zh, -np.inf))
     Zc = np.divide(acc, np.maximum(wt, 1e-6))
+    if top:
+        Zc = np.where(np.isfinite(high), high, Zc)
+    if heights is not None:
+        Zc = np.where(np.isfinite(heights), heights, Zc)
 
     # Only emit verts used by covered cells.
     used = np.zeros((H + 1, W + 1), bool)
@@ -257,7 +284,7 @@ def mesh_from_coverage(cov, Z, x0, x1, y0, y1):
         x = x0 + j * dx
         y = y1 - i * dy
         P.append((float(x), float(y), float(Zc[i, j])))
-        N.append((0.0, 0.0, 1.0))
+        N.append(tuple(float(v) for v in normals[i, j]) if normals is not None else (0.0, 0.0, 1.0))
     tris = []
     for i, j in zip(ys, xs):
         a, b = int(index[i, j]), int(index[i, j + 1])
@@ -431,6 +458,20 @@ def coverage_field(ctx, stem, layer, P, tris, streams, ptris, world, extent):
             painted = cv2.resize(painted, (mw, mh), interpolation=cv2.INTER_LINEAR)[..., None]
             pcov = cv2.resize(pcov.astype("uint8"), (mw, mh), interpolation=cv2.INTER_NEAREST) > 0
         has &= pcov & (painted[..., 0] >= float(o.get("paint_min", 0.1)))
+    source_fill = dlc.dire_source_fill(ctx, extent, (mh, mw))
+    if source_fill is not None:
+        has |= (Z_l > -1e8) & source_fill
+    Z_g = Z_t = Z_b = None
+    if dlc.enabled(ctx):
+        Z_t = ground_height(ctx, extent, (mh, mw), black=False)
+        Z_b = ground_height(ctx, extent, (mh, mw), black=True)
+        Z_g = ground_height(ctx, extent, (mh, mw))
+    bed = dlc.dire_source_bed(ctx, extent, (mh, mw))
+    if bed is not None:
+        # Unpainted source bed standing over the ground beneath it: its own
+        # material is hidden, so without lava there the low ground shows.
+        under = np.where(Z_g > -1e8, Z_g, -1e9) if Z_g is not None else np.full((mh, mw), -1e9, np.float32)
+        has |= (Z_l > -1e8) & bed & (Z_l > under + float(o.get("bed_rise", 8.0)))
     if has.any():
         _dist, labels = cv2.distanceTransformWithLabels(
             (~has).astype("uint8"), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
@@ -438,8 +479,9 @@ def coverage_field(ctx, stem, layer, P, tris, streams, ptris, world, extent):
         heights[1:] = Z_l[has]
         nearest = heights[labels]
         allowed = ((Z_w - nearest) <= float(o.get("max_rise", 128.0))).astype("uint8")
+        extension = float(o.get("source_extend", 0.0)) if dlc.enabled(ctx) else float(o.get("extend", 128.0))
         cov_m = grow_coverage((has & (allowed > 0)).astype("uint8"), mesh_res,
-                              float(o.get("bridge", 512.0)), float(o.get("extend", 128.0)), allowed=allowed)
+                              float(o.get("bridge", 512.0)), extension, allowed=allowed)
         cov_m |= (has & (allowed == 0)).astype("uint8")
     else:
         nearest = np.full((mh, mw), 256.0, np.float32)
@@ -458,26 +500,19 @@ def coverage_field(ctx, stem, layer, P, tris, streams, ptris, world, extent):
         cov_m[(yy > 6800)[:, None] & (xx > 8680)[None, :]] = 0
     rock_m = dlc.dire_connection(ctx, extent, (mh, mw), rock=True)
     ground_m = dlc.dire_connection(ctx, extent, (mh, mw), ground=True)
-    Z_m = np.where(has, np.maximum(Z_l, Z_w), Z_w)
-    Z_m[has & (allowed == 0)] = Z_l[has & (allowed == 0)]
+    Z_m = np.where(has, Z_l, Z_w)
     if join is not None:
         new_join = (join > 0) & ~has
         low = np.minimum(Z_w, nearest)
-        Z_g = ground_height(ctx, extent, (mh, mw))
         if Z_g is None:
             Z_g = np.full(Z_m.shape, -1e9, np.float32)
-        elif Z_g.shape != (mh, mw):
-            Z_g = cv2.resize(Z_g, (mw, mh), interpolation=cv2.INTER_NEAREST)
         low = np.maximum(low, np.where(Z_g > -1e8, Z_g, -1e9))
         Z_m[new_join] = low[new_join]
-        # Low black-corner ground must not hide the new outer arc. High inner
-        # terrain still caps growth below its cliffs and keeps the source bed.
-        high = Z_g > dlc.DIRE_GROUND_Z + 64
-        Z_m[new_join & high] = np.minimum(Z_m[new_join & high], dlc.DIRE_GROUND_Z)
-        original = (join > 0) & (Z_l > -1e8)
-        low_ground = original & ~high & (Z_g > -1e8)
-        Z_m[low_ground] = np.maximum(Z_l[low_ground], Z_g[low_ground])
-        Z_m[original & high] = Z_l[original & high]
+        # New join follows the terrain beneath it. Clamping this surface to
+        # the low corner ground exposed high terrain through the lava.
+        original = (join > 0) & (Z_l > -1e8) & (Z_g > -1e8)
+        Z_m[original] = np.maximum(Z_l[original], Z_g[original])
+    lava_cells = cov_m > 0
     # Where the lava meets what stands over it (stones, ledges, raised
     # grass): grown lava stays at the lava's own height and reaches a little
     # under them, so its edge is hidden beneath them instead of wrapping
@@ -494,6 +529,31 @@ def coverage_field(ctx, stem, layer, P, tris, streams, ptris, world, extent):
             keep &= join == 0
         Z_m[keep] = nearest[keep]
         cov_m = (cov_m | band).astype(np.uint8)
+    if Z_g is not None:
+        # Ground a little above the lava would show through it (the overlay
+        # lies `lift` over its height): the black corner's ground wherever it
+        # does, the terrain where it is an island inside the lava (a bank or
+        # ledge the lava meets keeps the lava under it). The props' band
+        # beyond the lava stays low on purpose.
+        rise = float(o.get("poke_rise", 64.0))
+        if Z_b is not None:
+            poke = lava_cells & (Z_b > -1e8) & (Z_b > Z_m - 3.0) & (Z_b - Z_m <= rise)
+            Z_m[poke] = np.maximum(Z_m[poke], Z_b[poke])
+        if Z_t is not None:
+            poke = lava_cells & (Z_t > -1e8) & (Z_t > Z_m - 3.0) & (Z_t - Z_m <= rise)
+            if poke.any():
+                _n, lab = cv2.connectedComponents(poke.astype(np.uint8), connectivity=8)
+                edge = (cv2.dilate((cov_m == 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & poke
+                island = poke & ~np.isin(lab, np.unique(lab[edge]))
+                # By the join, level ground barely over the lava (a tile's top
+                # a few units above it, running on under a stone) is covered
+                # too; a bank's slope is not.
+                if join is not None:
+                    gy, gx = np.gradient(np.where(Z_t > -1e8, Z_t, Z_m), mesh_res)
+                    near = cv2.dilate(join, _disk(128.0 / mesh_res)) > 0
+                    island |= poke & near & (np.hypot(gx, gy) < 0.15) & \
+                        (Z_t - Z_m <= float(o.get("poke_level", 12.0)))
+                Z_m[island] = np.maximum(Z_m[island], Z_t[island])
     cut = dlc.dire_cut(ctx, extent, (mh, mw))
     if cut is not None:
         cov_m[cut] = 0
@@ -508,9 +568,6 @@ def coverage_field(ctx, stem, layer, P, tris, streams, ptris, world, extent):
         # the stones, which stay over it).
         rim_w = float(o.get("rim", 160.0))
         ring = (cv2.dilate(cov_m, _disk(rim_w / mesh_res + 2)) > 0) & zone & (combined == 0)
-        Z_g = ground_height(ctx, extent, (mh, mw))
-        if Z_g is not None and Z_g.shape != (mh, mw):
-            Z_g = cv2.resize(Z_g, (mw, mh), interpolation=cv2.INTER_NEAREST)
         base = Z_w if Z_g is None else np.where(Z_g > -1e8, Z_g, Z_w)
         Z_m[ring] = base[ring]
         combined[ring] = 1
@@ -522,7 +579,8 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
     """Bake lava into an atlas over `extent` (or the mesh AABB grown by
     extend). Coverage is morphologically closed and dilated so gaps between
     arms fill; a mesh_res grid over that coverage is the overlay geometry.
-    Returns (extent, png path, overlay_P, overlay_N, overlay_tris)."""
+    Returns the extent, texture path, lava mesh and, on custom terrains, a
+    separate ground/rim mesh using the corner's lit material."""
     import cv2
     import numpy as np
     from PIL import Image
@@ -614,6 +672,9 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
     else:
         source_cov = None
     if paint is not None:
+        source_fade = dlc.dire_source_fade(ctx, (x0, x1, y0, y1), (Hh, W))
+        if source_fade is not None:
+            paint = paint * (1 - source_fade[:, :, None])
         a = sample(height)
         thr = float(o.get("crust_base", 0.3)) + float(o.get("crust_span", 0.6)) * paint[:, :, 0]
         c = np.clip((thr - a) / float(o.get("crust_soft", 0.18)) + 0.5, 0, 1)
@@ -674,14 +735,41 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
             v = np.clip(dist / width, 0, 1)
             return lo + (1 - lo) * v * v * (3 - 2 * v)
         # Toward the outer edge (the arc's cut and the northern shelf): all
-        # lava there, the map's own included, darkens to its outline.
-        outer_edge = (rock_only > 0) | (ground_only > 0)
+        # lava there, the map's own included, darkens to its outline -- over
+        # rim_fall units at the arc and the eastern gaps, fall at the shelf.
+        shelf_edge = (rock_only > 0) | (ground_only > 0)
         cut_a = dlc.dire_cut(ctx, (x0, x1, y0, y1), (Hh, W))
-        if cut_a is not None:
-            outer_edge |= cut_a
-        if outer_edge.any():
-            d = cv2.distanceTransform((~outer_edge).astype(np.uint8), cv2.DIST_L2, 5) * cell
-            out = out * ramp(d, fall)[:, :, None]
+        k = np.ones((Hh, W), np.float32)
+        if shelf_edge.any():
+            d = cv2.distanceTransform((~shelf_edge).astype(np.uint8), cv2.DIST_L2, 5) * cell
+            k = np.minimum(k, ramp(d, fall))
+        if cut_a is not None and cut_a.any():
+            # In the eastern gaps the lava stops short of the cut: it darkens
+            # to where it stops (the rim starts there), not to the cut.
+            edge = cut_a.copy()
+            zone_f = dlc.dire_rim(ctx, (x0, x1, y0, y1), (Hh, W))
+            if zone_f is not None:
+                gaps = np.zeros((Hh, W), bool)
+                for gx, gy0, gy1 in dlc.DIRE_EAST_GAPS:
+                    gaps |= ((ys >= gy0) & (ys <= gy1))[:, None] & (xs >= gx - 192.0)[None, :]
+                short = gaps & zone_f & (lava_cov == 0) & ~shelf_edge
+                _n, lab = cv2.connectedComponents((short | cut_a).astype(np.uint8))
+                edge |= np.isin(lab, np.unique(lab[cut_a])) & (lab > 0)
+            d = cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, 5) * cell
+            rim_fall = float(o.get("rim_fall", 160.0))
+            kr = ramp(d, rim_fall)
+            k = np.minimum(k, kr)
+            # Bright flow keeps its glow under a plain multiplier and drops
+            # to black at the last moment: toward the edge, lava brighter
+            # than rim_ref is held to rim_ref times the same darkening, so
+            # all of it fades into the black over the same width.
+            lum = out @ np.asarray([0.299, 0.587, 0.114], np.float32)
+            cap = float(o.get("rim_ref", 80.0))
+            w = np.clip(d / rim_fall, 0, 1)
+            w = 1 - w * w * (3 - 2 * w)
+            hold = np.where(lum > cap, cap / np.maximum(lum, 1e-3), 1.0)
+            k = k * (1 - w * (1 - hold))
+        out = out * k[:, :, None]
         # Toward whatever stands over it (stones, the base's tile steps) the
         # lava darkens as the map's does under its banks: the lava the join
         # made has no vertex paint for it, and grown lava reaches under
@@ -722,10 +810,11 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
         bank_t = np.clip((dist_in - feather_field) / bank, 0, 1)
         bank_t = bank_t * bank_t * (3 - 2 * bank_t)
         weight = (1 - bank_t) * soft
+        # The outer-edge ramp above owns the rim's lava side. Darkening from
+        # lava_cov's silhouette as well would add a second black band at the
+        # join polygons' inner boundaries. Other banks retain their rock blend.
         zone_b = dlc.dire_rim(ctx, (x0, x1, y0, y1), (Hh, W))
         if zone_b is not None:
-            # The rim replaces the bank on the lava's own edge; the northern
-            # grass's forced rock and ground keep it.
             weight = np.where(zone_b & (rock_only == 0) & (ground_only == 0), 0.0, weight)
         lo = float(o.get("bank_floor", 0.35))
         out = out * (1 - (1 - lo) * weight)[:, :, None]
@@ -750,10 +839,11 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
             d_l = cv2.distanceTransform((lava_cov == 0).astype(np.uint8), cv2.DIST_L2, 5) * cell
             # Then its rock at the rim's shade, not brighter than the ground
             # it meets: black, dark rock, ground, one ramp as at the rim.
-            crust_w = float(o.get("rim_crust", 36.0))
+            crust_w = float(o.get("rim_crust", 20.0))
             k = np.clip(d_l / (crust_w * 2.5), 0, 1)
             k = k * k * (3 - 2 * k)
-            shade = 0.06 + (float(o.get("rim_shade", 0.8)) - 0.06) * k
+            rim_shade = 1.0 if getattr(ctx, "_lava_custom_ground", False) else float(o.get("rim_shade", 0.8))
+            shade = 0.06 + (rim_shade - 0.06) * k
             # Into the ground over the shelf's own height (the rock band is
             # narrower than the rim).
             to_ground = np.clip((d_l - crust_w * 2.5) / float(o.get("shelf_fade", 72.0)), 0, 1)
@@ -772,14 +862,16 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
                 near = (near * near * (3 - 2 * near))[:, :, None]
                 out = out * (1 - near * 0.85)
 
-    # The rim: past the lava's visible outer edge, black crust, then the
-    # corner's dark rock, darker still, fading into the ground.
+    # The rim: past the lava's visible outer edge, one ramp from black crust
+    # through the corner's dark rock into the ground. The darkening covers the
+    # ground beneath as well: drawn over it, the rock (weight a) fades from
+    # rim_fade_from units out while the crust (dark) clears over rim_dark
+    # units, so the two never leave a band of flat rock between them.
     zone = dlc.dire_rim(ctx, (x0, x1, y0, y1), (Hh, W))
     rim_alpha = None
     shelf_blend = None
     if zone is not None and lava_cov.any():
         rim_w = float(o.get("rim", 160.0))
-        crust_w = float(o.get("rim_crust", 36.0))
         # The rim from the lava's own edge, at the atlas's resolution: the
         # mesh's 6-unit cells only bound it.
         ring = zone & (lava_cov == 0) & (rock_only == 0) & (ground_only == 0)
@@ -788,13 +880,20 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
             ring &= d < rim_w
             rim_rock = bank_data or dlc.corner_bank(ctx, (x0, x1, y0, y1), (W, Hh))
             rock = rim_rock[0] if rim_rock is not None else np.full((Hh, W, 3), 60.0, np.float32)
-            k = np.clip(d / (crust_w * 2.5), 0, 1)
+            k = np.clip(d / float(o.get("rim_dark", 96.0)), 0, 1)
             k = k * k * (3 - 2 * k)
-            shade = 0.06 + (float(o.get("rim_shade", 0.8)) - 0.06) * k
-            colour = rock * shade[:, :, None]
+            rim_shade = 1.0 if getattr(ctx, "_lava_custom_ground", False) else float(o.get("rim_shade", 0.8))
+            dark = 0.06 + 0.94 * k
+            fade_from = min(float(o.get("rim_fade_from", 16.0)), rim_w - 1.0)
+            a = np.clip((rim_w - d) / (rim_w - fade_from), 0, 1)
+            a = a * a * (3 - 2 * a)
+            # Over the ground G: dark * (a * rock + (1 - a) * G). Its colour
+            # tends to the rock's where it fades out (a and the alpha both
+            # reach 0 at rim units): continuous, as the shelf blends into it.
+            rim_a = 1 - dark * (1 - a)
+            colour = rock * (rim_shade * np.where(rim_a > 1e-4, dark * a / np.maximum(rim_a, 1e-4), 1.0))[:, :, None]
             out = np.where(ring[:, :, None], colour, out)
-            a = np.clip((rim_w - d) / (rim_w * 0.55), 0, 1)
-            rim_alpha = np.where(ring, a * a * (3 - 2 * a), -1.0)
+            rim_alpha = np.where(ring, rim_a, -1.0)
             # Past the rim (mesh cells the lava's own edge doesn't reach):
             # nothing drawn.
             beyond = zone & (lava_cov == 0) & (rock_only == 0) & (ground_only == 0) & ~ring
@@ -805,7 +904,6 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
             if shelf.any():
                 sx = np.clip((xs - 7300.0) / 400.0, 0, 1)
                 sx = (sx * sx * (3 - 2 * sx))[None, :] * shelf
-                rim_a = np.where(d < rim_w, a * a * (3 - 2 * a), 0.0)
                 out = out * (1 - sx[:, :, None]) + colour * sx[:, :, None]
                 shelf_blend = (sx, rim_a)
             else:
@@ -857,12 +955,218 @@ def bake(ctx, stem, m, layer, tint, P, tris, repeat, data=None, extent=None,
     Image.fromarray(rgba.astype(np.uint8), "RGBA").save(p)
     alpha_rel = f"materials/dota2tools/textures/{stem}_translucency.png"
     Image.fromarray(rgba[:, :, 3].astype(np.uint8), "L").save(ctx.content / alpha_rel)
+    custom = getattr(ctx, "_lava_custom_ground", False)
+    under_rel = None
+    if custom:
+        # Custom terrains: the transition goes on an opaque mesh lit as the
+        # corner's own ground is (same shader, tint and light); a translucent
+        # lit one is lit differently on every terrain. Its colour is the
+        # transition already composited over the corner's ground texels,
+        # which it ends in where the corner model takes over.
+        G = dlc.corner_bank(ctx, (x0, x1, y0, y1), (W, Hh), ground=True)
+        G = G[0] if G is not None else out
+        under = alpha[:, :, None] * out + (1 - alpha[:, :, None]) * G
+        # Under the lava, where the corner model stands over it anyway: the
+        # corner's own ground (the corner's triangles reach under the lava).
+        Zb_t = ground_height(ctx, (x0, x1, y0, y1), (mh, mw), black=True)
+        if Zb_t is not None:
+            over = ((Zb_t > -1e8) & (Zb_t + 2.0 > Z_m + float(o.get("lift", 4.0)) - 0.25)).astype(np.uint8)
+            over = cv2.resize(over, (W, Hh), interpolation=cv2.INTER_NEAREST) > 0
+            under = np.where(((lava_cov > 0) & over)[:, :, None], G, under)
+        under_rel = f"materials/dota2tools/textures/{stem}_under.png"
+        Image.fromarray(np.clip(under + 0.5, 0, 255).astype(np.uint8), "RGB").save(ctx.content / under_rel)
     ctx.log(f"lava: {stem}'s light baked, {W} x {Hh} px ({cell:.2f} u/px), "
             f"bridge {bridge:.0f} extend {extend:.0f}, light at {pitch:.0f}/{yaw:.0f}")
-    oP, oN, oTris = mesh_from_coverage(combined_m, Z_m, x0, x1, y0, y1)
+    top = dlc.enabled(ctx)
+    oP, oN, oTris = mesh_from_coverage(combined_m, Z_m, x0, x1, y0, y1, top=top)
+    gP, gN, gTris = [], [], []
+    if custom:
+        # The transition cells, and one shared coarse cell of the lava's
+        # edge under the lava (independent triangulation otherwise leaves a
+        # one-pixel uncovered line at their shared edge). Where the black
+        # corner is the ground, it is the corner mesh's own triangles: the
+        # shader lights and shadows per vertex, so only the same vertices
+        # light it as the corner model beside it (a finer grid takes sharper
+        # shadows, cut off at its edge). Elsewhere a grid on the ground
+        # itself, with the corner ground's normals; the shelf keeps its level.
+        ground_cov = ((combined_m > 0) & (cov_m == 0)).astype(np.uint8)
+        ground_cov = (cv2.dilate(ground_cov, np.ones((3, 3), np.uint8)) & combined_m).astype(np.uint8)
+        Zb_c = ground_height(ctx, (x0, x1, y0, y1), ground_cov.shape, black=True)
+        Zt_c = ground_height(ctx, (x0, x1, y0, y1), ground_cov.shape, black=False)
+        if Zb_c is not None:
+            on_black = Zb_c > -1e8
+            if Zt_c is not None:
+                on_black &= ~(Zt_c > Zb_c + 1.0)
+            black_tris = corner_triangles(ctx, (x0, x1, y0, y1), (ground_cov > 0) & on_black)
+            # The grid keeps every cell the triangles don't wholly cover,
+            # so the two overlap by a cell instead of leaving a crack.
+            inside = np.zeros(ground_cov.shape, np.uint8)
+            if black_tris[2]:
+                bP_ = np.asarray(black_tris[0], np.float64)
+                gh_, gw_ = ground_cov.shape
+                for t in black_tris[2]:
+                    v = bP_[list(t)]
+                    pts = np.stack([(v[:, 0] - x0) / (x1 - x0) * gw_ - 0.5,
+                                    (y1 - v[:, 1]) / (y1 - y0) * gh_ - 0.5], 1)
+                    cv2.fillConvexPoly(inside, np.round(pts).astype(np.int32), 1)
+                inside = cv2.erode(inside, np.ones((3, 3), np.uint8))
+            ground_cov = (ground_cov & (inside == 0)).astype(np.uint8)
+        else:
+            black_tris = ([], [], [])
+        gh, gw = ground_cov.shape
+        dx, dy = (x1 - x0) / gw, (y1 - y0) / gh
+        Zv = ground_height(ctx, (x0 - dx / 2, x1 + dx / 2, y0 - dy / 2, y1 + dy / 2), (gh + 1, gw + 1))
+        if Zv is not None:
+            # Off the black corner, away from the lava: squares as coarse as
+            # the corner's, so they take the same soft shadows; the fine
+            # grid keeps only the rest (overlapping them by a cell).
+            qP, qN, qT, quads = lattice_quads((x0, x1, y0, y1), (ground_cov > 0) & (cov_m == 0), Zv)
+            if qT:
+                base = len(black_tris[0])
+                black_tris = (list(black_tris[0]) + qP, list(black_tris[1]) + qN,
+                              list(black_tris[2]) + [(a + base, b + base, c + base) for a, b, c in qT])
+                quads = cv2.erode(quads.astype(np.uint8), np.ones((3, 3), np.uint8))
+                ground_cov = (ground_cov & (quads == 0)).astype(np.uint8)
+        heights = None
+        if Zv is not None:
+            heights = np.where(Zv > -1e8, Zv, np.nan).astype(np.float32)
+            if rock_m is not None:
+                shelf = np.zeros((gh + 1, gw + 1), bool)
+                cells = (rock_m > 0) | (ground_m > 0)
+                for di, dj in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                    shelf[di:di + gh, dj:dj + gw] |= cells
+                heights[shelf] = np.nan
+        oP, oN, oTris = mesh_from_coverage(cov_m, Z_m, x0, x1, y0, y1, top=top)
+        gP, gN, gTris = mesh_from_coverage(ground_cov, Z_m, x0, x1, y0, y1, top=top,
+                                           normals=corner_normals(ctx, (x0, x1, y0, y1), ground_cov.shape),
+                                           heights=heights)
+        # Just under the corner's triangles where the two overlap.
+        gP = [(px, py, pz - 0.1) for px, py, pz in gP]
     ctx.log(f"lava: {stem} overlay mesh {len(oTris)} tris at {mesh_res:g} u "
             f"({mw}x{mh} cells, was {len(tris)} map tris)")
-    return (float(x0), float(x1), float(y0), float(y1)), rel, oP, oN, oTris
+    if not custom:
+        black_tris = ([], [], [])
+    return (float(x0), float(x1), float(y0), float(y1)), rel, oP, oN, oTris, gP, gN, gTris, under_rel, black_tris
+
+
+def lattice_quads(extent, ok, Zv, step=64.0):
+    """Squares of a step-unit lattice (aligned as the black corner's) wholly
+    made of `ok` cells (a grid over extent), two triangles each, over the
+    highest ground under them (Zv: heights at the grid's corners).
+    Returns (positions, normals, triangles, the cells they cover)."""
+    import numpy as np
+    x0, x1, y0, y1 = extent
+    H, W = ok.shape
+    dx, dy = (x1 - x0) / W, (y1 - y0) / H
+    xs = x0 + (np.arange(W) + 0.5) * dx
+    ys = y1 - (np.arange(H) + 0.5) * dy
+    qx = np.floor(xs / step).astype(int)
+    qy = np.floor(ys / step).astype(int)
+    covered = np.zeros((H, W), bool)
+    Zs = np.where(np.isfinite(Zv) & (Zv > -1e8), Zv, -np.inf)
+    corners = {}
+    P, T = [], []
+
+    def corner(i, j, z):
+        if (i, j) not in corners:
+            corners[i, j] = len(P)
+            P.append([i * step, j * step, z])
+        else:
+            P[corners[i, j]][2] = max(P[corners[i, j]][2], z)
+        return corners[i, j]
+    squares = []
+    for i in np.unique(qx):
+        cols = qx == i
+        if cols.sum() * dx < step - 1.5 * dx:
+            continue
+        for j in np.unique(qy):
+            rows = qy == j
+            if rows.sum() * dy < step - 1.5 * dy:
+                continue
+            cell = ok[np.ix_(rows, cols)]
+            if not cell.all():
+                continue
+            r = np.nonzero(rows)[0]
+            c = np.nonzero(cols)[0]
+            z = Zs[r[0]:r[-1] + 2, c[0]:c[-1] + 2].max()
+            if not np.isfinite(z):
+                continue
+            squares.append((i, j, float(z)))
+            covered[np.ix_(rows, cols)] = True
+    for i, j, z in squares:
+        a, b = corner(i, j, z), corner(i + 1, j, z)
+        c, d = corner(i, j + 1, z), corner(i + 1, j + 1, z)
+        T += [(a, b, d), (a, d, c)]
+    if not T:
+        return [], [], [], covered
+    return [tuple(p) for p in P], [(0.0, 0.0, 1.0)] * len(P), T, covered
+
+
+def corner_triangles(ctx, extent, need):
+    """The black corner mesh's Dire triangles reaching cells of `need` (a
+    grid over extent): (positions, normals, triangles), whole and unlifted."""
+    import cv2
+    import numpy as np
+    found = mapinfo.black_corners(ctx.tools, ctx.addon, ctx.map)
+    if not found or not found[1].get("dire") or not need.any():
+        return [], [], []
+    x0, x1, y0, y1 = extent
+    H, W = need.shape
+    P = np.asarray(found[2], np.float64)
+    N = np.asarray(found[3], np.float64)
+    T = np.asarray(found[1]["dire"], np.int64)
+    V = P[T]
+    c0 = np.floor((V[..., 0].min(1) - x0) / (x1 - x0) * W).astype(int)
+    c1 = np.floor((V[..., 0].max(1) - x0) / (x1 - x0) * W).astype(int)
+    r0 = np.floor((y1 - V[..., 1].max(1)) / (y1 - y0) * H).astype(int)
+    r1 = np.floor((y1 - V[..., 1].min(1)) / (y1 - y0) * H).astype(int)
+    inside = (c1 >= 0) & (c0 < W) & (r1 >= 0) & (r0 < H)
+    c0, c1 = np.clip(c0, 0, W - 1), np.clip(c1, 0, W - 1)
+    r0, r1 = np.clip(r0, 0, H - 1), np.clip(r1, 0, H - 1)
+    # Cells of each triangle's own outline (its bounding box would take
+    # neighbours along the diagonals too).
+    keep = []
+    for k in np.nonzero(inside)[0]:
+        box = need[r0[k]:r1[k] + 1, c0[k]:c1[k] + 1]
+        if not box.any():
+            continue
+        tri = np.zeros(box.shape, np.uint8)
+        pts = np.stack([(V[k, :, 0] - x0) / (x1 - x0) * W - c0[k],
+                        (y1 - V[k, :, 1]) / (y1 - y0) * H - r0[k]], 1)
+        cv2.fillConvexPoly(tri, np.round(pts).astype(np.int32), 1)
+        if (box & (tri > 0)).any():
+            keep.append(k)
+    if not keep:
+        return [], [], []
+    T = T[keep]
+    used, inv = np.unique(T.ravel(), return_inverse=True)
+    return ([tuple(p) for p in P[used]], [tuple(n) for n in N[used]],
+            [tuple(t) for t in inv.reshape(-1, 3)])
+
+
+def corner_normals(ctx, extent, shape):
+    """The black corner mesh's normals at a coverage grid's corners
+    ((rows + 1, cols + 1, 3)), straight up where it has none."""
+    import cv2
+    import numpy as np
+    from dota2tools import lightbake
+    found = mapinfo.black_corners(ctx.tools, ctx.addon, ctx.map)
+    H, W = shape
+    up = np.zeros((H + 1, W + 1, 3), np.float32)
+    up[..., 2] = 1.0
+    if not found or not found[1].get("dire"):
+        return up
+    x0, x1, y0, y1 = extent
+    dx, dy = (x1 - x0) / W, (y1 - y0) / H
+    P = np.asarray(found[2], np.float32)
+    N = np.asarray(found[3], np.float32)
+    grid, covered = lightbake.rasterize(P, np.asarray(found[1]["dire"], np.int64), N,
+                                        (x0 - dx / 2, x1 + dx / 2, y0 - dy / 2, y1 + dy / 2), dx)
+    grid = cv2.resize(grid, (W + 1, H + 1), interpolation=cv2.INTER_LINEAR)
+    covered = cv2.resize(covered.astype(np.uint8), (W + 1, H + 1), interpolation=cv2.INTER_NEAREST) > 0
+    length = np.linalg.norm(grid, axis=2, keepdims=True)
+    ok = covered & (length[..., 0] > 1e-3) & (grid[..., 2] > 0)
+    return np.where(ok[..., None], grid / np.maximum(length, 1e-6), up)
 
 
 def coverage_query(overlays, inset=-24.0, res=6.0, rise=24.0):
@@ -1280,8 +1584,13 @@ def plain_piece(ctx, stem, mat, m, layer, tint, P, N, tris, data, repeat, roshan
     ctx.log(f"lava: {stem} on {mat} layer {layer}")
 
 
-def hidden_source(ctx, mat):
-    """A same-length transparent material alias for an original lava mesh."""
+def hidden_source(ctx, mat, m, layer):
+    """A same-length transparent material alias for an original lava mesh.
+
+    Multiblend names its colour inputs TextureColor0..3, not TextureColor.
+    Use a simple material so one cleared colour and translucency input hide
+    every original layer instead of leaving the flowing lava visible.
+    """
     from PIL import Image
     alias = str(Path(mat).with_name("nil_" + Path(mat).name[4:]))
     assert len(alias) == len(mat) and alias != mat
@@ -1292,7 +1601,8 @@ def hidden_source(ctx, mat):
     ctx.override_material(
         mat, HIDDEN,
         "dota2-tools map renderer: original lava replaced by its baked overlay",
-        edits={"TextureColor": clear}, out=alias)
+        edits={"TextureColor": clear}, out=alias,
+        source=corners.simple_material(m, layer, [1.0, 1.0, 1.0], unlit=True))
     return alias
 
 
@@ -1367,7 +1677,7 @@ def run(ctx):
                 plain_piece(ctx, f"{base}_south", mat, m, layer, tint, uP, uN, uT,
                             data, float(ctx.options.get("plain_repeat", 1200.0)))
         if mat not in hidden:
-            hidden[mat] = hidden_source(ctx, mat)
+            hidden[mat] = hidden_source(ctx, mat, m, layer)
         ctx.rename_in_map(rel, mat.encode(), hidden[mat].encode())
         groups = spatial_groups(P, sets, group_gap)
         if len(groups) > 1:
@@ -1461,35 +1771,68 @@ def run(ctx):
             if not has_source:
                 ctx.log(f"lava: {tstem} empty, skipping")
                 continue
-            box, png, oP, oN, oT = bake(ctx, tstem, m, layer, tint, P, tris, repeat, data,
-                                        extent=extent, light_cache=light_cache, light_extent=full)
+            box, png, oP, oN, oT, gP, gN, gT, under_png, (bP, bN, bT) = bake(
+                ctx, tstem, m, layer, tint, P, tris, repeat, data,
+                extent=extent, light_cache=light_cache, light_extent=full)
             ownership = list(tile_ownership(extent, tiles))
             south = south_blend(ctx)
             if south is not None:
                 ownership[2] = max(ownership[2], south[0])
             oP, oN, oT = clip_mesh(oP, oN, oT, ownership)
-            if not oT:
+            gP, gN, gT = clip_mesh(gP, gN, gT, ownership)
+            if bT:
+                # The corner's own triangles stay whole: each in the tile
+                # holding its middle (inside that tile's atlas by far).
+                bV = np.asarray(bP, np.float64)[np.asarray(bT, np.int64)].mean(1)
+                mine = (bV[:, 0] >= ownership[0]) & (bV[:, 0] < ownership[1]) & \
+                    (bV[:, 1] >= ownership[2]) & (bV[:, 1] < ownership[3])
+                base = len(gP)
+                gP, gN = list(gP) + list(bP), list(gN) + list(bN)
+                gT = list(gT) + [(a + base, b + base, c + base)
+                                 for (a, b, c), m in zip(bT, mine) if m]
+            if not oT and not gT:
                 ctx.log(f"lava: {tstem} overlay empty, skipping")
                 continue
-            overlays.append((box, oP, oT))
             bx0, bx1, by0, by1 = box
-            vmat = f"materials/dota2tools/{tstem}.vmat"
-            ctx.write(f"{FOLDER}/{tstem}.dmx", corners.dmx_text(
-                oT, oP, oN, lift,
-                uv=lambda x, y, bx0=bx0, bx1=bx1, by0=by0, by1=by1:
-                    ((x - bx0) / (bx1 - bx0), (by1 - y) / (by1 - by0))))
-            ctx.write(vmat,
-                      f"// dota2-tools map renderer: {mat}'s lava layer {layer}, its light baked\n\n"
-                      "Layer0\n{\n\tshader \"global_lit_simple.vfx\"\n\tF_FULLBRIGHT 1\n"
-                      "\tF_TRANSLUCENT 1\n"
-                      f"\tTextureColor \"{png}\"\n"
-                      f"\tTextureTranslucency \"{Path(png).with_name(f'{tstem}_translucency.png')}\"\n}}\n")
-            ctx.compile([vmat])
-            vmdl = ctx.write(f"{FOLDER}/{tstem}.vmdl",
-                             corners.VMDL.format(material=vmat, name=tstem,
-                                                 mesh=f"{FOLDER}/{tstem}.dmx"))
-            ctx.compile([vmdl])
-            ctx.add_model(vmdl, tstem, (0, 0, 0))
-            ctx.log(f"lava: {tstem} on {mat} layer {layer} ({len(oT)} tris)")
+            uv = lambda x, y, bx0=bx0, bx1=bx1, by0=by0, by1=by1: \
+                ((x - bx0) / (bx1 - bx0), (by1 - y) / (by1 - by0))
+            if oT:
+                overlays.append((box, oP, oT))
+                vmat = f"materials/dota2tools/{tstem}.vmat"
+                ctx.write(f"{FOLDER}/{tstem}.dmx", corners.dmx_text(oT, oP, oN, lift, uv=uv))
+                ctx.write(vmat,
+                          f"// dota2-tools map renderer: {mat}'s lava layer {layer}, its light baked\n\n"
+                          "Layer0\n{\n\tshader \"global_lit_simple.vfx\"\n\tF_FULLBRIGHT 1\n"
+                          "\tF_TRANSLUCENT 1\n"
+                          f"\tTextureColor \"{png}\"\n"
+                          f"\tTextureTranslucency \"{Path(png).with_name(f'{tstem}_translucency.png')}\"\n}}\n")
+                ctx.compile([vmat])
+                vmdl = ctx.write(f"{FOLDER}/{tstem}.vmdl",
+                                 corners.VMDL.format(material=vmat, name=tstem,
+                                                     mesh=f"{FOLDER}/{tstem}.dmx"))
+                ctx.compile([vmdl])
+                ctx.add_model(vmdl, tstem, (0, 0, 0))
+                ctx.log(f"lava: {tstem} on {mat} layer {layer} ({len(oT)} tris)")
+            if gT:
+                # The transition on custom terrains: opaque, on the corner
+                # ground's own lit shader and tint, just under the lava.
+                gstem = f"{tstem}_ground"
+                gvmat = f"materials/dota2tools/{gstem}.vmat"
+                co = ctx.tools.settings["render"].get("corners", {})
+                shade = [float(v) for v in co.get("shade_dire", corners.SHADE["dire"])]
+                gmat = {"shader": "global_lit_simple.vfx",
+                        "ints": {"F_FULLBRIGHT": 1} if co.get("unlit", False) else {}, "floats": {},
+                        "vectors": {"g_vColorTint": shade + [0.0], "g_vTexCoordScale": [1.0, 1.0, 0.0, 0.0],
+                                    "g_vTexCoordOffset": [0.0, 0.0, 0.0, 0.0]}}
+                ctx.write(f"{FOLDER}/{gstem}.dmx", corners.dmx_text(gT, gP, gN, lift - 0.5, uv=uv))
+                ctx.write(gvmat, mapinfo.source_vmat(gmat, {"TextureColor": under_png}, comment=(
+                    "dota2-tools map renderer: the Dire lava corner's rim and shelf, lit as the corner's ground")))
+                ctx.compile([gvmat])
+                gvmdl = ctx.write(f"{FOLDER}/{gstem}.vmdl",
+                                  corners.VMDL.format(material=gvmat, name=gstem,
+                                                      mesh=f"{FOLDER}/{gstem}.dmx"))
+                ctx.compile([gvmdl])
+                ctx.add_model(gvmdl, gstem, (0, 0, 0))
+                ctx.log(f"lava: {gstem} uses the corner ground's lit material ({len(gT)} tris)")
     if ctx.options.get("grass_noshadow", True):
         grass_noshadow(ctx, final_grass_query(ctx, overlays))

@@ -352,7 +352,7 @@ class RenderTab(QtWidgets.QWidget):
         q = QtWidgets.QSpinBox()
         q.setRange(0, 100)
         q.setSpecialValueText("auto")
-        q.setToolTip("JPEG/WebP quality; auto: 25 for JPEG (the live interactive map's), 30 for WebP")
+        q.setToolTip("JPEG/WebP quality; auto: 91 for both")
         q.setValue(int(value or 0))
         return q
 
