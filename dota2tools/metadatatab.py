@@ -17,7 +17,7 @@ class MetadataTab(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         intro = QtWidgets.QLabel(
             "Exports navigation, elevation, entities, neutral camps, creep routes, no-ward areas and river flow "
-            "directly from compiled map resources. No custom game or console log is used.")
+            "directly from compiled map resources. Optional camp compositions use the Windows binary or a live addon capture.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
@@ -38,6 +38,16 @@ class MetadataTab(QtWidgets.QWidget):
                                "Native is the map's own navigation grid; finer cells copy the navigation cell "
                                "they lie in, coarser ones are passable where at least half of what they cover is.")
         form.addRow("Grid size", self.c_grid)
+        self.c_neutrals = QtWidgets.QComboBox()
+        self.c_neutrals.addItem("Auto (binary for base maps, inject for addons)", "auto")
+        self.c_neutrals.addItem("Off", "off")
+        self.c_neutrals.addItem("Based on Windows server binary", "binary")
+        self.c_neutrals.addItem("Inject script and observe live spawns", "inject")
+        self.c_neutrals.setToolTip("Auto reads base maps from the Windows server binary and observes addons live. "
+                                   "Binary reads stock camp rosters offline. Injection runs the selected addon "
+                                   "in a temporary shadow addon on a hidden display and records its actual neutral spawns; "
+                                   "the selected addon is not modified.")
+        form.addRow("Inject neutral groups", self.c_neutrals)
         layout.addWidget(group)
 
         group = QtWidgets.QGroupBox("Output")
@@ -91,6 +101,7 @@ class MetadataTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Map Metadata", "Choose a map and an output folder.")
             return
         self.app.work(
-            lambda: mapmetadata.export(self.app.tools, self.addon(), map_name, out, self.app.say, cell=cell),
+            lambda: mapmetadata.export(self.app.tools, self.addon(), map_name, out, self.app.say, cell=cell,
+                                       neutrals=self.c_neutrals.currentData()),
             lambda result: result and self.app.log(f"done: map metadata in {result}"),
             notify=f"Map Metadata export of {map_name}")
