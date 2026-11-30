@@ -1,9 +1,7 @@
-"""Observe neutral camps in the selected Source 2 addon.
+"""Enumerate native neutral compositions in a temporary stock addon.
 
-A temporary shadow addon links the selected addon's files, wraps its real
-addon_game_mode.lua, and records units as that addon spawns them. VConsole
-returns JSONL records; the game is then closed. The selected addon is never
-modified.
+One controlled spawner per group and difficulty; VConsole returns the exact
+unit batch. No selected map or addon is loaded or modified.
 """
 import os
 import re
@@ -17,272 +15,7 @@ from . import core, vconsole
 
 
 CAPTURE_ADDON = "dota2tools_neutral_capture"
-ORIGINAL = "_dota2tools_original_game_mode.lua"
 MARKER = "DOTA2TOOLS_NEUTRAL_CAPTURE "
-
-
-SCRIPT = r'''if not IsServer() then return end
-local MARKER = "''' + MARKER + r'''"
-local spawners = {}
-local camps = {}
-local positions = {}
-local counts = {}
-local seen = {}
-local original_done = false
-local original_error = nil
-local capture_started = 0
-local settled_at = nil
-
-local function emit(kind, body)
-	print(MARKER .. kind .. " " .. tostring(body or ""))
-end
-
-local function quote(value)
-	return string.format("%q", tostring(value or ""))
-end
-
-local function key(x, y)
-	return string.format("%.0f,%.0f", x, y)
-end
-
-local function near_spawner(unit)
-	local p = unit:GetAbsOrigin()
-	local best, distance = nil, 1500.0
-	for _, camp in ipairs(camps) do
-		local d = (p - camp.position):Length2D()
-		if d < distance then
-			best, distance = camp, d
-		end
-	end
-	return best
-end
-
-local function observe(unit)
-	if not unit or unit:IsNull() or seen[unit:entindex()] then return end
-	if not unit.GetUnitName or not unit.GetTeamNumber then return end
-	if unit:GetTeamNumber() ~= DOTA_TEAM_NEUTRALS then return end
-	if unit:GetClassname() ~= "npc_dota_creep_neutral" then return end
-	local name = unit:GetUnitName() or ""
-	local camp = near_spawner(unit)
-	if not camp then return end
-	seen[unit:entindex()] = true
-	local k = key(camp.position.x, camp.position.y)
-	positions[k] = camp.position
-	counts[k] = counts[k] or {}
-	counts[k][name] = (counts[k][name] or 0) + 1
-end
-
-local function observe_existing()
-	for _, unit in ipairs(Entities:FindAllByClassname("npc_dota_creature")) do
-		observe(unit)
-	end
-	emit("clock", string.format("game=%.3f real=%.3f", GameRules:GetGameTime(), Time()))
-end
-
-ListenToGameEvent("npc_spawned", function(event)
-	observe(EntIndexToHScript(event.entindex or -1))
-end, nil)
-
-local function discover_spawners()
-	if #spawners > 0 then return end
-	local spawner = Entities:FindByClassname(nil, "npc_dota_neutral_spawner")
-	while spawner do
-		local p = spawner:GetAbsOrigin()
-		local camp = { entity = spawner, position = p }
-		table.insert(spawners, spawner)
-		table.insert(camps, camp)
-		spawner = Entities:FindByClassname(spawner, "npc_dota_neutral_spawner")
-	end
-	emit("spawners", #spawners)
-	observe_existing()
-end
-
-local function finish_alpha_pick()
-	if not GameRules.AlphaPick or not GameRules.AlphaPick.Random then return end
-	for pid = 0, DOTA_MAX_TEAM_PLAYERS - 1 do
-		if PlayerResource:IsValidPlayerID(pid) then
-			GameRules.AlphaPick:Random(pid, true)
-		end
-	end
-	emit("custom_pick", "alpha_pick finishing")
-	GameRules.AlphaPick:Finish()
-end
-
-ListenToGameEvent("game_rules_state_change", function()
-	emit("state", GameRules:State_Get())
-end, nil)
-
-local capture_tick
-capture_tick = function()
-	if not original_done then
-		if original_error then
-			emit("error", "original activation failed; capture aborted")
-			SendToServerConsole("quit")
-			return nil
-		end
-		return 0.25
-	end
-	if capture_started == 0 then
-		capture_started = Time()
-		discover_spawners()
-	end
-	if GameRules:State_Get() < DOTA_GAMERULES_STATE_GAME_IN_PROGRESS then
-		if GameRules:State_Get() == DOTA_GAMERULES_STATE_CUSTOM_GAME_SETUP then
-			for pid = 0, DOTA_MAX_TEAM_PLAYERS - 1 do
-				if PlayerResource:IsValidPlayerID(pid) then
-					PlayerResource:SetCustomTeamAssignment(pid, DOTA_TEAM_GOODGUYS)
-				end
-			end
-			emit("custom_setup", "finishing local setup")
-			GameRules:FinishCustomGameSetup()
-			return 1.0
-		end
-		return 0.5
-	end
-	if settled_at == nil then
-		settled_at = GameRules:GetGameTime()
-		observe_existing()
-		emit("observing", string.format("camps=%d", #camps))
-		return 0.1
-	end
-	if GameRules:GetGameTime() - settled_at < 0.5 then return 0.1 end
-	observe_existing()
-	if next(counts) == nil then
-		emit("error", "no neutral creatures observed")
-		SendToServerConsole("quit")
-		return nil
-	end
-	for k, composition in pairs(counts) do
-		local p = positions[k]
-		local units = {}
-		for name, count in pairs(composition) do
-			table.insert(units, quote(name) .. "=" .. count)
-		end
-		table.sort(units)
-		emit("camp", string.format("x=%.2f y=%.2f %s", p.x, p.y, table.concat(units, ",")))
-	end
-	emit("done", string.format("spawners=%d camps=%d", #spawners, #camps))
-	SendToServerConsole("quit")
-	return nil
-end
-
-function Activate()
-	emit("activate", GameRules:State_Get())
-	local thinker = Entities:FindByClassname(nil, "worldent") or Entities:First()
-	if not thinker then
-		emit("error", "no entity available for activation think")
-		SendToServerConsole("quit")
-		return
-	end
-	thinker:SetContextThink("dota2tools_neutral_activate", function()
-		local mode = GameRules:GetGameModeEntity()
-		if not mode then return 0.1 end
-		emit("original_started", mode:GetClassname())
-		local ok, err = pcall(DOTA2TOOLS_ORIGINAL_ACTIVATE)
-		if not ok then
-			original_error = tostring(err)
-			emit("original_error", original_error)
-		else
-			original_done = true
-			emit("original_done", GameRules:State_Get())
-		end
-		GameRules:SetCustomGameSetupTimeout(1.0)
-		GameRules:SetPreGameTime(1.0)
-		discover_spawners()
-		ListenToGameEvent("game_rules_state_change", function()
-			if GameRules:State_Get() == DOTA_GAMERULES_STATE_PRE_GAME then
-				finish_alpha_pick()
-			end
-		end, nil)
-		mode:SetContextThink("dota2tools_neutral_capture", capture_tick, 0.0)
-		return nil
-	end, 0.0)
-end
-'''
-
-
-def prepare(tools, addon):
-    """A shadow addon sharing every file of addon, except its wrapped script."""
-    if not addon:
-        raise ValueError("live neutral capture needs an addon map")
-    source = tools.root / "game" / "dota_addons" / addon
-    target = tools.root / "game" / "dota_addons" / CAPTURE_ADDON
-    script = source / "scripts/vscripts/addon_game_mode.lua"
-    if not script.exists():
-        raise ValueError(f"{addon}: no scripts/vscripts/addon_game_mode.lua")
-    if target.exists() or target.is_symlink():
-        raise ValueError(f"temporary addon already exists: {target}")
-    target.mkdir()
-    for entry in source.iterdir():
-        if entry.name != "scripts":
-            (target / entry.name).symlink_to(entry)
-    (target / "scripts").mkdir()
-    for entry in (source / "scripts").iterdir():
-        if entry.name != "vscripts":
-            (target / "scripts" / entry.name).symlink_to(entry)
-    (target / "scripts/vscripts").mkdir()
-    for entry in script.parent.iterdir():
-        if entry.name != "addon_game_mode.lua":
-            (target / "scripts/vscripts" / entry.name).symlink_to(entry)
-    (target / "scripts/vscripts" / ORIGINAL).symlink_to(script)
-    original = script.read_text(errors="replace")
-    replacement = re.sub(r"function\s+Activate\s*\(\s*\)", "function DOTA2TOOLS_ORIGINAL_ACTIVATE()", original, count=1)
-    if replacement == original:
-        shutil.rmtree(target)
-        raise ValueError(f"{script}: no Activate function to wrap")
-    (target / "scripts/vscripts/addon_game_mode.lua").write_text(replacement + "\n" + SCRIPT + "\n")
-    info = target / "addoninfo.txt"
-    if info.is_symlink():
-        text = info.read_text(errors="replace")
-        info.unlink()
-        info.write_text(text)
-    return target
-
-
-def cleanup(tools):
-    target = tools.root / "game" / "dota_addons" / CAPTURE_ADDON
-    if target.is_symlink():
-        target.unlink()
-    elif target.exists():
-        shutil.rmtree(target)
-
-
-def parse_compositions(text):
-    units = {}
-    for item in text.split(","):
-        match = re.match(r'"((?:[^"\\]|\\.)*)"=(\d+)$', item)
-        if match:
-            name = bytes(match.group(1), "utf-8").decode("unicode_escape")
-            units[name] = int(match.group(2))
-    return units
-
-
-def parse(lines):
-    camps = []
-    for line in lines:
-        if MARKER not in line:
-            continue
-        text = line.split(MARKER, 1)[1].strip()
-        if text.startswith("camp "):
-            m = re.match(r"camp x=(-?[\d.]+) y=(-?[\d.]+)\s*(.*)$", text)
-            if not m:
-                continue
-            camps.append({"x": float(m.group(1)), "y": float(m.group(2)),
-                          "units": parse_compositions(m.group(3))})
-        elif text.startswith("composition "):
-            m = re.match(r"composition group=(\d+) difficulty=(\d+)\s*(.*)$", text)
-            if not m:
-                continue
-            units = {}
-            for item in m.group(3).split(","):
-                match = re.match(r'"((?:[^"\\]|\\.)*)"=(\d+)$', item)
-                if match:
-                    name = bytes(match.group(1), "utf-8").decode("unicode_escape")
-                    units[name] = int(match.group(2))
-            camps.append({"group": int(m.group(1)), "difficulty": int(m.group(2)), "units": units})
-        elif text.startswith("done "):
-            return camps
-    raise ValueError("capture ended without its completion record")
 
 
 PROBE_SCRIPT = r'''if not IsServer() then return end
@@ -369,7 +102,7 @@ function Activate()
 	thinker:SetContextThink("dota2tools_controlled_init", function()
 		if not GameRules:GetGameModeEntity() then return 0.1 end
 		for group = 1, DOTA2TOOLS_GROUP_COUNT do
-			for difficulty = 0, 3 do table.insert(combinations, {group, difficulty}) end
+			for difficulty = 0, DOTA2TOOLS_DIFFICULTY_COUNT - 1 do table.insert(combinations, {group, difficulty}) end
 		end
 		GameRules:SetCustomGameSetupTimeout(1.0)
 		GameRules:SetPreGameTime(1.0)
@@ -384,8 +117,9 @@ end
 '''
 
 
-def capture_compositions(tools, addon="", map_name="", log=print, timeout=900):
-    """Every native spawn group at every camp difficulty, in a stock shadow addon."""
+def capture_compositions(tools, dimensions, log=print, timeout=900):
+    """Every map-declared group and difficulty, in a stock shadow addon."""
+    groups, difficulties = dimensions
     source = tools.root / "game" / "dota_addons" / "dota2tools_controlled_capture_source"
     if source.exists():
         raise ValueError(f"temporary addon already exists: {source}")
@@ -394,34 +128,85 @@ def capture_compositions(tools, addon="", map_name="", log=print, timeout=900):
     (source / "maps/dota.vpk").symlink_to(tools.root / "game/dota/maps/dota.vpk")
     (source / "addoninfo.txt").write_text('"AddonInfo"\n{\n "IsPlayable" "1"\n "maps" "dota"\n}\n')
     (source / "scripts/vscripts/addon_game_mode.lua").write_text("function Activate()\nend\n")
-    groups = 7
-    server = tools.game_root / "game" / "dota" / "bin" / "win64" / "server.dll"
-    if server.exists():
-        from . import neutral_camps
-        groups = len(neutral_camps.extract(server)) - 1
+    script = (f"DOTA2TOOLS_GROUP_COUNT = {groups}\n"
+              f"DOTA2TOOLS_DIFFICULTY_COUNT = {difficulties}\n" + PROBE_SCRIPT)
     try:
-        original = SCRIPT
-        try:
-            globals()["SCRIPT"] = "DOTA2TOOLS_GROUP_COUNT = " + str(groups) + "\n" + PROBE_SCRIPT
-            records = capture(tools, source.name, "dota", log, timeout)
-            compositions = [None] + [[None] * 4 for _ in range(groups)]
-            for record in records:
-                group, difficulty = record["group"], record["difficulty"]
-                if not 1 <= group <= groups or not 0 <= difficulty < 4:
-                    raise ValueError(f"unexpected controlled composition: {record}")
-                compositions[group][difficulty] = record["units"] or None
-            if any(row[difficulty] is None for row in compositions[1:] for difficulty in range(4)):
-                raise ValueError("controlled capture has incomplete group/difficulty combinations")
-            return compositions
-        finally:
-            globals()["SCRIPT"] = original
+        records = capture(tools, source.name, "dota", log, timeout, script)
+        compositions = [None] + [[None] * difficulties for _ in range(groups)]
+        received = set()
+        for record in records:
+            group, difficulty = record["group"], record["difficulty"]
+            if not 1 <= group <= groups or not 0 <= difficulty < difficulties:
+                raise ValueError(f"unexpected controlled composition: {record}")
+            if (group, difficulty) in received:
+                raise ValueError(f"duplicate controlled composition: {record}")
+            received.add((group, difficulty))
+            compositions[group][difficulty] = record["units"]
+        expected = {(group, difficulty) for group in range(1, groups + 1)
+                    for difficulty in range(difficulties)}
+        if received != expected:
+            raise ValueError(f"controlled capture missing combinations: {sorted(expected - received)}")
+        return compositions
     finally:
         shutil.rmtree(source)
 
 
-def capture(tools, addon, map_name, log=print, timeout=900):
+def parse_compositions(text):
+    if not text:
+        return {}
+    units = {}
+    for item in text.split(","):
+        match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"=(\d+)', item)
+        if not match:
+            raise ValueError(f"malformed controlled unit record: {item!r}")
+        name = bytes(match.group(1), "utf-8").decode("unicode_escape")
+        if not name.startswith("npc_dota_neutral_"):
+            raise ValueError(f"unexpected controlled unit classname: {name!r}")
+        units[name] = int(match.group(2))
+    return units
+
+
+def parse(lines):
+    camps = []
+    for line in lines:
+        if MARKER not in line:
+            continue
+        text = line.split(MARKER, 1)[1].strip()
+        if text.startswith("composition "):
+            m = re.fullmatch(r"composition group=(\d+) difficulty=(\d+)\s*(.*)", text)
+            if not m:
+                raise ValueError(f"malformed controlled composition: {text!r}")
+            camps.append({"group": int(m.group(1)), "difficulty": int(m.group(2)),
+                          "units": parse_compositions(m.group(3))})
+        elif text.startswith("done "):
+            return camps
+    raise ValueError("capture ended without its completion record")
+
+
+def cleanup(tools):
+    target = tools.root / "game/dota_addons" / CAPTURE_ADDON
+    if target.is_symlink():
+        target.unlink()
+    elif target.exists():
+        shutil.rmtree(target)
+
+
+def prepare(tools, addon, script):
+    source = tools.root / "game/dota_addons" / addon
+    target = tools.root / "game/dota_addons" / CAPTURE_ADDON
+    if target.exists():
+        raise ValueError(f"temporary addon already exists: {target}")
+    target.mkdir()
+    for entry in source.iterdir():
+        if entry.name != "scripts":
+            (target / entry.name).symlink_to(entry)
+    (target / "scripts/vscripts").mkdir(parents=True)
+    (target / "scripts/vscripts/addon_game_mode.lua").write_text(script)
+
+
+def capture(tools, addon, map_name, log=print, timeout=900, script=""):
     deadline = time.monotonic() + timeout
-    prepare(tools, addon)
+    prepare(tools, addon, script)
     proc = None
     vc = vconsole.VConsole()
     logfile = tools.meta / "neutral_capture.log"
@@ -492,7 +277,7 @@ def capture(tools, addon, map_name, log=print, timeout=900):
             raise RuntimeError(f"neutral capture failed: {failure[0]}")
         camps = parse(vc.lines[mark:])
         if not camps:
-            raise RuntimeError("neutral capture completed without any observed camps")
+            raise RuntimeError("neutral capture completed without compositions")
         return camps
     finally:
         vc.close()
@@ -503,10 +288,3 @@ def capture(tools, addon, map_name, log=print, timeout=900):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
         cleanup(tools)
-
-
-def merge(groups, observed):
-    """Observed per-camp compositions, alongside the global binary table."""
-    out = dict(groups or {})
-    out["observedCamps"] = observed
-    return out
