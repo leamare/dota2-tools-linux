@@ -458,6 +458,73 @@ def collision_bounds(tools, addon, map_name, definition):
     return [radius, radius] if radius is not None else None
 
 
+DIFFICULTY_MARKS = {"E": 0, "M": 1, "H": 2, "A": 3}
+
+
+def fgd_choices(text, classname):
+    """{key: {value: label}} of an FGD entity's choices keys."""
+    m = re.search(r"=\s*%s\s*:" % re.escape(classname), text)
+    if not m:
+        return {}
+    start = text.index("[", m.end())
+    depth, i = 0, start
+    while i < len(text):
+        depth += {"[": 1, "]": -1}.get(text[i], 0)
+        if depth == 0:
+            break
+        i += 1
+    block = text[start + 1:i]
+    out = {}
+    for key, body in re.findall(r"(\w+)\s*\(\s*choices\s*\)[^=\[]*=\s*\[(.*?)\]", block, re.S):
+        out[key] = {int(v): label for v, label in re.findall(r"(-?\d+)\s*:\s*\"([^\"]*)\"", body)}
+    return out
+
+
+def spawn_type_groups(label):
+    """A spawn type's creep groups per camp type ([easy, moderate, hard,
+    ancient], None where it has none), from its label ("Kobolds (E), Ogres
+    (M), ..."); an unmarked group follows the one before it."""
+    groups, last = [None] * 4, -1
+    for part in label.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"(.*?)\s*\(([EMHA])\)(?:\s+-\s+.*)?$", part)
+        name, level = (m.group(1), DIFFICULTY_MARKS[m.group(2)]) if m else (part, last + 1)
+        if name and level <= 3:
+            groups[level] = name
+            last = level
+    return groups
+
+
+def indexed(choices):
+    """{value: label} as a list indexed by value, None in the gaps."""
+    values = [v for v in choices if v >= 0]
+    out = [None] * (max(values) + 1 if values else 0)
+    for v in values:
+        out[v] = choices[v]
+    return out
+
+
+def creep_groups(tools):
+    """The neutral spawner's camp types, spawn types (each a list of its creep
+    groups per camp type; 0, random, has none), pull and aggro types, as the
+    tools' entity definitions (game/dota/dota.fgd) list them."""
+    path = tools.root / "game" / "dota" / "dota.fgd"
+    choices = fgd_choices(path.read_text(errors="replace"), "npc_dota_neutral_spawner") if path.exists() else {}
+    out = {}
+    if "NeutralType" in choices:
+        out["neutralTypes"] = indexed(choices["NeutralType"])
+    spawn = choices.get("MinSpawnType") or choices.get("MaxSpawnType") or choices.get("ForcedSubType")
+    if spawn:
+        out["spawnTypes"] = [None if v == 0 or label is None else spawn_type_groups(label)
+                             for v, label in enumerate(indexed(spawn))]
+    for key, field in (("PullType", "pullTypes"), ("AggroType", "aggroTypes")):
+        if key in choices:
+            out[field] = indexed(choices[key])
+    return out or None
+
+
 def unit_definitions(tools, addon, map_name):
     """Unit KeyValues, with the map's custom definitions overriding the base."""
     units = {}
@@ -763,8 +830,12 @@ def export(tools, addon, map_name, out, log=print, cell=None):
     ward_json = {"data": [item["points"] for item in ward_polygons]}
     write("tools_no_wards.json", ward_json)
     (data_dir / "tools_no_wards.txt").write_text("".join(json.dumps(points) + "\n" for points in ward_json["data"]))
-    write("mapdata.json", {"data": groups})
-    write("mapdata_converted.json", converted_mapdata(groups, stats, camp_polygons), out)
+    dota_creep_groups = creep_groups(tools)
+    extra = {"dota_creep_groups": dota_creep_groups} if dota_creep_groups else {}
+    write("mapdata.json", {"data": dict(groups, **extra)})
+    converted = converted_mapdata(groups, stats, camp_polygons)
+    converted["data"].update(extra)
+    write("mapdata_converted.json", converted, out)
     write("path_corner.json", paths)
     write("lanedata.json", paths)
     write("npc_dota_spawner.json", spawners)
@@ -774,29 +845,18 @@ def export(tools, addon, map_name, out, log=print, cell=None):
     write("neutral_camps.json", neutral["data"])
     save_images(out, grid, levels, ward_mask, entities)
     manifest = {
-        "addon": addon, "map": map_name, "source": "compiled map resources",
+        "addon": addon, "map": map_name,
         "gridnavSource": grid["source"], "grid": worlddata(grid),
         "neutralCamps": len(groups.get("npc_dota_neutral_spawner", [])),
         "noWardPolygons": len(ward_polygons), "creepRoutes": len(paths["features"]),
         "riverFlowFeatures": len(rivers["features"]),
-        "notes": [
-            "Building stats are base KeyValues resolved through MapUnitName; runtime modifiers and neutral upgrade timing are not inferred.",
-            "Entity bounds come from resolved BoundsHullName collision hulls, not visual model bounds or entity scale. Model-dependent building bounds use half the model X span minus Dota's 16-unit inset; trees retain the interactive map's 64 by 64 fallback. Unknown native point-entity bounds are omitted.",
-            "River flow uses logical path nodes with move-speed type 1 and NPC type 0; decorative meshes and other speed zones are excluded.",
-            "Named player-start markers supplement Roshan and Tormentor positions; duplicate locations are removed.",
-            "Elevation samples five points per navigation cell on the base map's terrain and uses the custom game's 0.75 fractional-height threshold. Terrain variants share base Dota elevation. Enclosed and narrow edge gaps are nearest-filled; one neighbour-majority pass regularizes cell boundaries and tiny deep enclosed depressions take their dominant surrounding level.",
-        ],
     }
     if "nativeGrid" in grid:
         manifest["nativeGrid"] = grid["nativeGrid"]
     if "navigationCell" in grid:
         manifest["navigationCell"] = grid["navigationCell"]
-        manifest["notes"].append(
-            f"Resampled from the {grid['navigationCell']:g}-unit navigation grid to {grid['cell']:g}-unit cells: "
-            "finer cells copy the navigation cell they lie in, coarser cells are passable where at least half "
-            "of what they cover is. Elevation and no-ward areas are sampled at the new size.")
-    if grid["source"] is None:
-        manifest["notes"].append("No GNV was available; grid bounds came from map bounds and navigation is empty.")
+    if dota_creep_groups:
+        manifest["dota_creep_groups"] = dota_creep_groups
     write("metadata.json", manifest, out)
     log(f"metadata: exported {out}")
     return out
