@@ -6,11 +6,12 @@ import struct
 import subprocess
 import tempfile
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
-from . import core, mapinfo
+from . import core, mapinfo, native_hulls, neutral_camps
 
 GNV_MAGIC = 4208901805
 GNV_HEADER = struct.Struct("<Ifffiiii")
@@ -38,16 +39,9 @@ UNIT_STAT_FIELDS = {
     "ArmorPhysical": "armor",
     "AttackRate": "bat",
 }
-HULL_RADII = {
-    "DOTA_HULL_SIZE_SMALL": 8,
-    "DOTA_HULL_SIZE_REGULAR": 16,
-    "DOTA_HULL_SIZE_SIEGE": 16,
-    "DOTA_HULL_SIZE_HERO": 24,
-    "DOTA_HULL_SIZE_HUGE": 80,
-    "DOTA_HULL_SIZE_FILLER": 96,
-    "DOTA_HULL_SIZE_BARRACKS": 144,
-    "DOTA_HULL_SIZE_TOWER": 144,
-}
+@lru_cache(maxsize=4)
+def hull_radii(server):
+    return native_hulls.extract(server)
 
 
 def clean_name(value):
@@ -435,7 +429,7 @@ def entity_unit(entity, units):
     return matches[0] if len(matches) == 1 else (name, {})
 
 
-def collision_bounds(tools, addon, map_name, definition):
+def collision_bounds(tools, addon, map_name, definition, radii):
     """GetBoundingMaxs' XY extent from the unit's configured collision hull.
 
     Fixed hulls are independent of the render model and entity scale. Building
@@ -454,75 +448,42 @@ def collision_bounds(tools, addon, map_name, definition):
         upper = max(float(points[:, 0].max()) for points in meshes)
         radius = max(0.0, float((np.float32(upper) - np.float32(lower)) / np.float32(2) - np.float32(16)))
         return [radius, radius]
-    radius = HULL_RADII.get(hull)
+    radius = radii.get(hull)
     return [radius, radius] if radius is not None else None
 
 
-DIFFICULTY_MARKS = {"E": 0, "M": 1, "H": 2, "A": 3}
+def neutral_dimensions(entities):
+    """(group count, difficulty count) from this map's spawner settings.
+
+    Spawn groups are one-based, difficulties zero-based. Ranges include IDs
+    not directly referenced by a camp. No universal modern-game dimensions.
+    """
+    camps = [e for e in entities if e.get("classname") == "npc_dota_neutral_spawner"]
+    if not camps:
+        raise ValueError("map has no neutral spawners; cannot infer group and difficulty counts")
+    groups, difficulties = set(), set()
+    for entity in camps:
+        difficulty = number(entity.get("NeutralType", 0), None)
+        low = number(entity.get("MinSpawnType"), None)
+        high = number(entity.get("MaxSpawnType"), None)
+        if not isinstance(difficulty, int) or difficulty < 0:
+            raise ValueError(f"invalid neutral difficulty: {entity.get('NeutralType')!r}")
+        if not isinstance(low, int) or not isinstance(high, int) or not 1 <= low <= high <= neutral_camps.MAX_SPAWN_TYPES:
+            raise ValueError(f"invalid neutral spawn-type range: {low!r}–{high!r}")
+        if difficulty >= neutral_camps.MAX_CAMP_TYPES:
+            raise ValueError(f"unsupported neutral difficulty: {difficulty}")
+        difficulties.add(difficulty)
+        groups.update(range(low, high + 1))
+    return max(groups), max(difficulties) + 1
 
 
-def fgd_choices(text, classname):
-    """{key: {value: label}} of an FGD entity's choices keys."""
-    m = re.search(r"=\s*%s\s*:" % re.escape(classname), text)
-    if not m:
-        return {}
-    start = text.index("[", m.end())
-    depth, i = 0, start
-    while i < len(text):
-        depth += {"[": 1, "]": -1}.get(text[i], 0)
-        if depth == 0:
-            break
-        i += 1
-    block = text[start + 1:i]
-    out = {}
-    for key, body in re.findall(r"(\w+)\s*\(\s*choices\s*\)[^=\[]*=\s*\[(.*?)\]", block, re.S):
-        out[key] = {int(v): label for v, label in re.findall(r"(-?\d+)\s*:\s*\"([^\"]*)\"", body)}
-    return out
-
-
-def spawn_type_groups(label):
-    """A spawn type's creep groups per camp type ([easy, moderate, hard,
-    ancient], None where it has none), from its label ("Kobolds (E), Ogres
-    (M), ..."); an unmarked group follows the one before it."""
-    groups, last = [None] * 4, -1
-    for part in label.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        m = re.match(r"(.*?)\s*\(([EMHA])\)(?:\s+-\s+.*)?$", part)
-        name, level = (m.group(1), DIFFICULTY_MARKS[m.group(2)]) if m else (part, last + 1)
-        if name and level <= 3:
-            groups[level] = name
-            last = level
-    return groups
-
-
-def indexed(choices):
-    """{value: label} as a list indexed by value, None in the gaps."""
-    values = [v for v in choices if v >= 0]
-    out = [None] * (max(values) + 1 if values else 0)
-    for v in values:
-        out[v] = choices[v]
-    return out
-
-
-def creep_groups(tools):
-    """The neutral spawner's camp types, spawn types (each a list of its creep
-    groups per camp type; 0, random, has none), pull and aggro types, as the
-    tools' entity definitions (game/dota/dota.fgd) list them."""
-    path = tools.root / "game" / "dota" / "dota.fgd"
-    choices = fgd_choices(path.read_text(errors="replace"), "npc_dota_neutral_spawner") if path.exists() else {}
-    out = {}
-    if "NeutralType" in choices:
-        out["neutralTypes"] = indexed(choices["NeutralType"])
-    spawn = choices.get("MinSpawnType") or choices.get("MaxSpawnType") or choices.get("ForcedSubType")
-    if spawn:
-        out["spawnTypes"] = [None if v == 0 or label is None else spawn_type_groups(label)
-                             for v, label in enumerate(indexed(spawn))]
-    for key, field in (("PullType", "pullTypes"), ("AggroType", "aggroTypes")):
-        if key in choices:
-            out[field] = indexed(choices[key])
-    return out or None
+def creep_groups(tools, addon="", map_name="", dimensions=None):
+    """The native server's exact camp rosters, without FGD or localization."""
+    server = tools.game_root / "game" / "dota" / "bin" / "win64" / "server.dll"
+    if not server.exists():
+        raise ValueError(f"neutral binary does not exist: {server}")
+    units = unit_definitions(tools, addon, map_name)
+    return {"compositions": neutral_camps.extract(server, units, dimensions)}
 
 
 def unit_definitions(tools, addon, map_name):
@@ -553,6 +514,8 @@ def map_entity_data(tools, addon, map_name, entities, log=print):
     stats = {}
     bounds_cache = {}
     units = unit_definitions(tools, addon, map_name)
+    server = tools.game_root / "game" / "dota" / "bin" / "win64" / "server.dll"
+    radii = hull_radii(server)
     supplemental = []
     for entity in entities:
         classname = entity.get("classname", "")
@@ -610,7 +573,7 @@ def map_entity_data(tools, addon, map_name, entities, log=print):
                     stats[key][target] = round(value, 2) if target == "bat" else value
             if "bounds" not in stats[key] or group == "npc_dota_fort":
                 if unit_name not in bounds_cache:
-                    bounds_cache[unit_name] = collision_bounds(tools, addon, map_name, definition)
+                    bounds_cache[unit_name] = collision_bounds(tools, addon, map_name, definition, radii)
                 if bounds_cache[unit_name] is not None:
                     stats[key]["bounds"] = bounds_cache[unit_name]
     for group in ("npc_dota_roshan_spawner", "npc_dota_miniboss_spawner"):
@@ -790,9 +753,17 @@ def save_images(out, grid, elevation_data, no_wards, entities):
     stitched.save(img / "map_data.png")
 
 
-def export(tools, addon, map_name, out, log=print, cell=None):
+def export(tools, addon, map_name, out, log=print, cell=None, neutrals="auto"):
     """cell: the grid's cell size in units, a power-of-two step from the
-    map's navigation grid (None: the navigation grid's own)."""
+    map's navigation grid (None: the navigation grid's own). neutrals:
+    auto (binary for base maps, inject for addons), off, binary (Windows
+    server table), or inject (enumerate native groups in a live game)."""
+    if neutrals not in ("auto", "off", "binary", "inject"):
+        raise ValueError("neutral composition mode must be auto, off, binary or inject")
+    if neutrals == "inject" and not addon:
+        raise ValueError("live neutral capture needs an addon; use binary for a base-game map")
+    if neutrals == "auto":
+        neutrals = "inject" if addon else "binary"
     out = Path(out).expanduser().resolve()
     data_dir = out / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -830,11 +801,17 @@ def export(tools, addon, map_name, out, log=print, cell=None):
     ward_json = {"data": [item["points"] for item in ward_polygons]}
     write("tools_no_wards.json", ward_json)
     (data_dir / "tools_no_wards.txt").write_text("".join(json.dumps(points) + "\n" for points in ward_json["data"]))
-    dota_creep_groups = creep_groups(tools)
+    neutral_shape = neutral_dimensions(entities) if neutrals != "off" else None
+    if neutral_shape:
+        log(f"metadata: map declares {neutral_shape[0]} spawn groups and {neutral_shape[1]} camp difficulties")
+    dota_creep_groups = creep_groups(tools, addon, map_name, neutral_shape) if neutrals == "binary" else None
+    if neutrals == "inject":
+        from . import live_neutrals
+        dota_creep_groups = {"compositions": live_neutrals.capture_compositions(tools, neutral_shape, log=log)}
     extra = {"dota_creep_groups": dota_creep_groups} if dota_creep_groups else {}
-    write("mapdata.json", {"data": dict(groups, **extra)})
     converted = converted_mapdata(groups, stats, camp_polygons)
     converted["data"].update(extra)
+    write("mapdata.json", {"data": dict(groups, **extra)})
     write("mapdata_converted.json", converted, out)
     write("path_corner.json", paths)
     write("lanedata.json", paths)
