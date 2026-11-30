@@ -513,6 +513,9 @@ class Launcher(App):
         from .rendertab import RenderTab
         self.render_tab = RenderTab(self)
         tabs.addTab(self.render_tab, "Map renderer")
+        from .metadatatab import MetadataTab
+        self.metadata_tab = MetadataTab(self)
+        tabs.addTab(self.metadata_tab, "Map Metadata")
         tabs.addTab(self.proton_tab(), "Proton")
         tabs.addTab(self.builds_tab(), "Builds")
         tabs.addTab(self.tools_tab(), "Tools")

@@ -8,6 +8,7 @@ KV3 text and decompiles models; compiled textures are decoded here
 (core.vtex_image).
 """
 import collections
+import json
 import re
 import shutil
 import struct
@@ -372,11 +373,13 @@ def decompile_textured(data):
     return meshes
 
 
-def decompile_streams(data):
+def decompile_streams(data, unique=False, with_indices=False):
     """A compiled model's first mesh with every vertex stream, per face
     corner: ({stream name: array (n, k)}, triangles (m, 3)) -- texcoord$1..3
     of a map's blend meshes are its vertex paint (VertexPaintBlendParams,
-    ...BlendParams1, VertexPaintTintColor)."""
+    ...BlendParams1, VertexPaintTintColor). With unique=True, return the
+    underlying vertices before each stream's face-corner indices. With
+    with_indices=True, append {stream name: face-corner vertex indices}."""
     import numpy as np
     from . import dmxbin
     with tempfile.TemporaryDirectory() as d:
@@ -385,16 +388,19 @@ def decompile_streams(data):
         subprocess.run([S2V, "-i", str(f), "-o", str(Path(d) / "out"), "-d"], capture_output=True, cwd=d)
         found = sorted(Path(d).glob("**/*.dmx"))
         if not found:
-            return {}, np.zeros((0, 3), np.int64)
+            empty = {}, np.zeros((0, 3), np.int64)
+            return empty + ({},) if with_indices else empty
         x = dmxbin.Dmx(found[0].read_bytes())
     vd = [e for e in x.elements if e.type == "DmeVertexData"][0]
-    streams = {}
+    streams, indices = {}, {}
     for name in vd.attrs.get("vertexFormat", []):
         if name + "Indices" not in vd.attrs:
             continue
         vals = np.asarray(vd.attrs[name], np.float32)
         idx = np.asarray(vd.attrs[name + "Indices"], np.int64)
-        streams[name] = vals.reshape(len(vals), -1)[idx] if vals.ndim > 1 else vals[idx][:, None]
+        vals = vals.reshape(len(vals), -1) if vals.ndim > 1 else vals[:, None]
+        streams[name] = vals if unique else vals[idx]
+        indices[name] = idx
     tris = []
     for e in x.elements:
         if e.type == "DmeFaceSet":
@@ -405,18 +411,29 @@ def decompile_streams(data):
                     poly = []
                 else:
                     poly.append(k)
-    return streams, np.asarray(tris, np.int64)
+    result = streams, np.asarray(tris, np.int64)
+    return result + (indices,) if with_indices else result
 
 
 # --- entities and bounds ----------------------------------------------------------
 
 def _kv3_values(text):
-    """The `values = { ... }` blocks of an entity lump's KV3 text, as dicts of
-    strings (numbers and vectors kept as their text)."""
+    """The `values = { ... }` blocks of an entity lump's KV3 text, as dicts.
+    Numbers and vectors stay as text; triple-quoted arrays become lists."""
     out = []
     for m in re.finditer(r"\bvalues\s*=\s*\{(.*?)\n\t*\}", text, re.S):
         d = {}
-        for k, v in re.findall(r"^\s*(\w+)\s*=\s*(.+?)\s*$", m.group(1), re.M):
+
+        def array(match):
+            raw = match.group(2).strip()
+            try:
+                d[match.group(1)] = json.loads(re.sub(r",\s*([\]\}])", r"\1", raw))
+            except json.JSONDecodeError:
+                d[match.group(1)] = raw
+            return ""
+
+        body = re.sub(r'^\s*(\w+)\s*=\s*"""(.*?)"""', array, m.group(1), flags=re.M | re.S)
+        for k, v in re.findall(r"^\s*(\w+)\s*=\s*(.+?)\s*$", body, re.M):
             d[k] = v.strip().strip('"')
         out.append(d)
     return out

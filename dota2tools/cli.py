@@ -11,6 +11,7 @@
                        | download BUILD [--username NAME] [--qr | --client] | commands BUILD
                        | use BUILD | reset | delete BUILD]
     dota2-tools new-addon FOLDER [--title NAME] [--map MAP] [--from ADDON] [--from-map MAP]
+    dota2-tools metadata --map MAP [--addon NAME] [--out DIR]
     dota2-tools render maps [--addon NAME]
     dota2-tools render auto --map MAP [--addon NAME]      prepare, export in a hidden SFM, stitch
     dota2-tools render prepare --map MAP [--addon NAME] [--frames DIR] [--rect X0 X1 Y0 Y1]
@@ -234,6 +235,15 @@ def cmd_render(tools, args):
         mr.stitch(tools, args.frames, args.out, args.addon or "", args.map, args.session)
 
 
+def cmd_metadata(tools, args):
+    from . import mapmetadata
+    if not args.map:
+        raise SystemExit("--map MAP")
+    out = args.out or str(Path.home() / "Pictures" / "dota2-map-metadata" / (args.addon or "dota") / args.map)
+    mapmetadata.export(tools, args.addon or "", args.map, out)
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     extra = []
@@ -292,11 +302,15 @@ def main(argv=None):
     p.add_argument("--map", default="", help="its map's name (default: the folder name)")
     p.add_argument("--from", dest="base", default=core.TEMPLATE_ADDON, help="the addon to copy (default addon_template)")
     p.add_argument("--from-map", default="", help="the base's map to rename (default: its first)")
+    p = sub.add_parser("metadata", help="export navigation, entities, camps and pictures from map resources")
+    p.add_argument("--addon", help="the addon whose map to export (none: the base game's maps)")
+    p.add_argument("--map", required=True)
+    p.add_argument("--out", help="output folder (default: ~/Pictures/dota2-map-metadata/ADDON/MAP)")
     p = sub.add_parser("render", help="top-down map pictures through Source Filmmaker")
     p.add_argument("what", choices=["maps", "prepare", "auto", "stitch", "tiles"])
     p.add_argument("--picture", help="tiles: the picture to cut (a full picture)")
     p.add_argument("--format", default="jpg", choices=["jpg", "webp", "png"], help="tiles: their format")
-    p.add_argument("--quality", type=int, default=0, help="tiles: jpg/webp quality (0: 25 for jpg, 30 for webp)")
+    p.add_argument("--quality", type=int, default=0, help="tiles: jpg/webp quality (0: 91)")
     p.add_argument("--addon", help="the addon whose map to render (none: the base game's maps)")
     p.add_argument("--map")
     p.add_argument("--frames", help="the folder SFM exports the frames into")
@@ -337,6 +351,8 @@ def main(argv=None):
         return cmd_proton(tools, args)
     if args.cmd == "builds":
         return cmd_builds(tools, args)
+    if args.cmd == "metadata":
+        return cmd_metadata(tools, args)
     if args.cmd == "render":
         return cmd_render(tools, args)
     if args.cmd == "new-addon":

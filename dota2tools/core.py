@@ -114,7 +114,8 @@ DEFAULT_SETTINGS = {
                "prerun_enabled": True,
                "prerun": ["builtin:flies", "builtin:tools_materials", "builtin:edge_trees",
                           "builtin:corners", "builtin:lava", "builtin:dire_lava_corner", "builtin:fountain",
-                          "builtin:riverbed", "builtin:dire_base_paint"],
+                          "builtin:riverbed", "builtin:river_paint", "builtin:building_skins",
+                          "builtin:dire_base_paint"],
                # prerun/edge_trees.py: the edge trees' leaves an oak's (tint: recoloured)
                "edge_trees": {"tint": "", "shade": 0.7, "unlit": False},
                # prerun/corners.py: the black fields beyond the corners as models on
@@ -126,7 +127,8 @@ DEFAULT_SETTINGS = {
                         "max_side": 4096, "tile_overlap": 224.0, "feather": 16.0,
                         "bridge": 512.0, "extend": 128.0, "max_rise": 128.0, "bank": 32.0,
                         "paint_min": 0.1, "join_light": 0.35,
-                        "bank_floor": 0.35, "bank_texture": True, "mesh_res": 6.0,
+                        "bank_floor": 0.35, "bank_texture": True,
+                        "mesh_res": 6.0,
                         "edge_feather": 6.0, "shared_atlas": False, "grass_noshadow": True,
                         "corner_min_y": 4096.0, "corner_south_fade": 512.0, "roshan_brightness": 1.8,
                         "roshan_edge": 96.0},
@@ -138,6 +140,11 @@ DEFAULT_SETTINGS = {
                # prerun/riverbed.py: mid's stray Radiant riverbed tile on the Dire
                # riverbed material (a rebuilt map copy, its tile set cloned).
                "riverbed": {},
+               # prerun/river_paint.py: suppress custom riverbeds' contaminating
+               # layers at mid/Roshan, preserving normal textures and vertex tint.
+               "river_paint": {},
+               # prerun/building_skins.py: per-entity Radiant/Dire gate and outpost groups.
+               "building_skins": {},
                # prerun/dire_base_paint.py: copy the lighter paint over the Dire
                # base's layer seam, without moving its tiles, trees or props.
                "dire_base_paint": {},
@@ -145,6 +152,10 @@ DEFAULT_SETTINGS = {
                # layer (the seam left of the fountain).
                "dire_base_tiles": {}},
 }
+
+LEGACY_PRERUN = ["builtin:flies", "builtin:tools_materials", "builtin:edge_trees",
+                 "builtin:corners", "builtin:lava", "builtin:dire_lava_corner", "builtin:fountain",
+                 "builtin:riverbed", "builtin:dire_base_paint"]
 
 
 # --- Steam's files ----------------------------------------------------------
@@ -467,7 +478,13 @@ class Tools:
     @property
     def settings(self):
         """The settings file over the defaults (read anew each time)."""
-        return merged(DEFAULT_SETTINGS, self.load(self.settings_file, {}))
+        saved = self.load(self.settings_file, {})
+        render = saved.get("render", {})
+        # Upgrade an untouched old script list, but preserve every custom list,
+        # including one from which the user later removes the new scripts.
+        if isinstance(render, dict) and render.get("prerun") == LEGACY_PRERUN:
+            render["prerun"] = DEFAULT_SETTINGS["render"]["prerun"]
+        return merged(DEFAULT_SETTINGS, saved)
 
     def save_settings(self, s):
         self.save(self.settings_file, s)
