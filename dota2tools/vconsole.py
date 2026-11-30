@@ -6,9 +6,9 @@ only one, and a client that connects and disconnects again while it loads
 brought it down ("Cannot recover from failed socket shutdown"). Commands sent
 before the map is in can crash it too: wait_loaded() first.
 
-Packets: a 4-byte type ("CMND" out, "PRNT" and others in), version
-0x00D40000, a 16-bit length counting the 12-byte header, a 16-bit handle;
-PRNT's text starts 28 bytes into its body.
+Packets: PRNT records have a 12-byte header (type, version 0x00D40000,
+16-bit length counting the header, 16-bit handle); their text starts 28 bytes
+into the body. The reader skips other record types, whose framing varies.
 """
 import importlib
 import re
@@ -50,16 +50,24 @@ class VConsole:
             if not d:
                 break
             buf += d
-            while len(buf) >= 12:
-                kind = buf[:4]
-                _, length, _ = struct.unpack(">IHH", buf[4:12])
-                if length < 12 or len(buf) < length:
+            while True:
+                pos = buf.find(b"PRNT")
+                if pos < 0:
+                    buf = buf[-3:]
+                    break
+                buf = buf[pos:]
+                if len(buf) < 12:
+                    break
+                version, length, _ = struct.unpack(">IHH", buf[4:12])
+                if version != 0x00D40000 or length < 41:
+                    buf = buf[1:]
+                    continue
+                if len(buf) < length:
                     break
                 body, buf = buf[12:length], buf[length:]
-                if kind == b"PRNT" and len(body) > 28:
-                    text = body[28:].split(b"\0")[0].decode("utf-8", "replace")
-                    with self.lock:
-                        self.lines.extend(text.splitlines() or [""])
+                text = body[28:].split(b"\0")[0].decode("utf-8", "replace")
+                with self.lock:
+                    self.lines.extend(text.splitlines() or [""])
 
     def send(self, command):
         body = command.encode() + b"\0"
@@ -88,7 +96,7 @@ class VConsole:
 
     def wait_loaded(self, timeout=900, alive=lambda: True):
         """Until the local player is fully in the map."""
-        return self.wait_for(r"signon state \w+ -> SIGNONSTATE_FULL", timeout, alive=alive)
+        return self.wait_for(r"(?i)signon state \w+ -> SIGNONSTATE_FULL|PR:OnFullyJoinedServer", timeout, alive=alive)
 
     def close(self):
         if self.sock:
