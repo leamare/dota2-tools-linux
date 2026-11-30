@@ -909,6 +909,9 @@ def install_app(tools):
                 shutil.rmtree(dst)
             shutil.copytree(APP_DIR, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".github",
                                                                         "packaging"))
+            # The copy has no git to tell its version: written down beside it.
+            from . import version
+            version.stamp(dst / "dota2tools")
         launcher.write_text(head + f'exec "$(dirname "$(readlink -f "$0")")/.dota2_tools/app/{LAUNCHER}" "$@"\n')
     launcher.chmod(0o755)
     icon = dota_icon(tools.steam)

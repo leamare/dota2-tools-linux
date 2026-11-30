@@ -17,6 +17,10 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
+# The AppImage has no git: its version written beside the package first.
+python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); from dota2tools import version; print(version.stamp(sys.argv[2], sys.argv[3] or None))" \
+  "$repo" "$repo/dota2tools" "${VERSION:-}"
+trap 'rm -rf "$work" "$repo/dota2tools/_version.txt"' EXIT
 PYTHONPATH="$repo" python-appimage build app --no-packaging -p 3.12 -l manylinux_2_28_x86_64 "$here"
 mv ./*-x86_64 AppDir
 

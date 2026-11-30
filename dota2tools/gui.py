@@ -175,7 +175,8 @@ class App(QtWidgets.QMainWindow):
         self.qr = None
         self.bridge = Bridge()
         self.bridge.run.connect(lambda f: f())
-        self.setWindowTitle("Dota 2 Workshop Tools")
+        from . import version
+        self.setWindowTitle(f"Dota 2 Workshop Tools {version.version()}")
         icon = core.dota_icon(core.STEAM_ROOT)
         if icon:
             self.setWindowIcon(QtGui.QIcon(icon))
@@ -1052,6 +1053,12 @@ class Launcher(App):
             g.addWidget(QtWidgets.QLabel(note), i, 1)
         g.setRowStretch(len(items), 1)
         g.setColumnStretch(1, 1)
+        from . import version
+        about = QtWidgets.QLabel(f"Version {version.version()} · "
+                                 f'<a href="{version.REPOSITORY}">{version.REPOSITORY}</a>')
+        about.setOpenExternalLinks(True)
+        about.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        g.addWidget(about, len(items) + 1, 0, 1, 2)
         return w
 
     def add_steam(self):

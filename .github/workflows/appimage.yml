@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The tags too: the version is git describe's.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:

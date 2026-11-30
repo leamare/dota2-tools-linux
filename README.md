@@ -85,7 +85,7 @@ Steam credentials are used only for depot downloads. They are not sent anywhere 
 | **Map Metadata** | Export navigation, entities, camps, routes and grid images. |
 | **Proton** | Select or install Proton versions. |
 | **Builds** | Download and switch between old Dota builds. |
-| **Tools** | Relink files, open folders and add the launcher to Steam. |
+| **Tools** | Relink files, open folders, add the launcher to Steam; the version and repository link. |
 
 **Settings** contains paths, Proton, Steam login, runtime selection, automatic updates and the console terminal.
 
@@ -93,6 +93,7 @@ Steam credentials are used only for depot downloads. They are not sent anywhere 
 
 ```sh
 # Installation and updates
+dota2-tools --version
 dota2-tools status
 dota2-tools update [--if-needed]
 dota2-tools link
@@ -159,10 +160,10 @@ Neutral composition modes:
 
 | Mode | Behavior |
 |---|---|
-| `auto` | Binary extraction for base maps; controlled live capture for addons. |
+| `auto` | The default: `inject`, for base maps and addons. |
 | `off` | Do not export compositions. |
 | `binary` | Read native compositions from the active Windows `server.dll`. |
-| `inject` | Spawn every group/difficulty combination in a temporary stock addon and capture exact compositions through VConsole. |
+| `inject` | Spawn every group/difficulty combination in a temporary addon and capture exact compositions through VConsole. A base map runs itself in that addon; an addon's map is replaced by stock Dota's. |
 
 Live capture is automatic, headless and silent. It removes its temporary addon and processes afterward and does not modify or run the selected addon.
 
@@ -189,3 +190,5 @@ packaging/appimage/build.sh
 ```
 
 The resulting `Dota2-Workshop-Tools-x86_64.AppImage` is written to the current directory.
+
+The version shown in the launcher's title, its Tools tab and `--version` is `git describe` of the checkout. The installed copy and the AppImage have no git, so `install_app` and the AppImage build write it into `dota2tools/_version.txt` (the AppImage build takes `VERSION` when set).
