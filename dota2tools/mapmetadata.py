@@ -477,13 +477,89 @@ def neutral_dimensions(entities):
     return max(groups), max(difficulties) + 1
 
 
+def fgd_choices(text, classname):
+    """A Hammer entity's numeric choice labels, without localization files."""
+    match = re.search(r"=\s*%s\s*:" % re.escape(classname), text)
+    if not match:
+        return {}
+    start = text.find("[", match.end())
+    if start < 0:
+        return {}
+    depth = 0
+    for end in range(start, len(text)):
+        depth += {"[": 1, "]": -1}.get(text[end], 0)
+        if depth == 0:
+            break
+    else:
+        return {}
+    out = {}
+    for key, body in re.findall(r"(\w+)\s*\(\s*choices\s*\)[^=\[]*=\s*\[(.*?)\]", text[start:end], re.S):
+        out[key] = {int(value): label.strip()
+                    for value, label in re.findall(r"(-?\d+)\s*:\s*\"([^\"]*)\"", body)}
+    return out
+
+
+def indexed(choices, length=None, fallback=None):
+    """Numeric choice labels as a list, with None in unassigned positions."""
+    values = [value for value in choices if value >= 0]
+    if length is None:
+        length = max(values) + 1 if values else 0
+    out = [None] * length
+    for value in values:
+        if value < length:
+            out[value] = choices[value]
+    if fallback is not None:
+        for value in range(max(values, default=-1) + 1, length):
+            out[value] = fallback(value)
+    return out
+
+
+def spawn_type_names(label, length):
+    """One group's display name per difficulty. An unmarked name follows the
+    preceding marked difficulty, matching Hammer's compact group notation."""
+    out, previous = [None] * length, -1
+    for part in map(str.strip, label.split(",")):
+        match = re.match(r"(.*?)\s*\(([EMHA])\)(?:\s+-\s+.*)?$", part)
+        if match:
+            name, level = match.group(1), "EMHA".index(match.group(2))
+        else:
+            name, level = part, previous + 1
+        if name and 0 <= level < length:
+            out[level] = name
+        previous = level
+    return out
+
+
+def neutral_lookups(tools, compositions, difficulty_count):
+    """Hammer labels for engine enums and spawn groups. Compositions control
+    spawn-group dimensions and null entries, never the other way around."""
+    path = tools.root / "game" / "dota" / "dota.fgd"
+    choices = fgd_choices(path.read_text(errors="replace"), "npc_dota_neutral_spawner") if path.exists() else {}
+    spawn = choices.get("MinSpawnType") or choices.get("MaxSpawnType") or choices.get("ForcedSubType") or {}
+    spawn_types = [None] * len(compositions)
+    for group in range(1, len(compositions)):
+        label = spawn.get(group)
+        spawn_types[group] = spawn_type_names(label, difficulty_count) if label else None
+        if spawn_types[group] is not None:
+            spawn_types[group] = [name if composition else None
+                                  for name, composition in zip(spawn_types[group], compositions[group])]
+    return {
+        "aggroTypes": indexed(choices.get("AggroType", {})),
+        "neutralTypes": indexed(choices.get("NeutralType", {}), difficulty_count,
+                                lambda value: f"Difficulty {value}"),
+        "pullTypes": indexed(choices.get("PullType", {})),
+        "spawnTypes": spawn_types,
+    }
+
+
 def creep_groups(tools, addon="", map_name="", dimensions=None):
-    """The native server's exact camp rosters, without FGD or localization."""
+    """The native server's exact camp rosters plus Hammer enum labels."""
     server = tools.game_root / "game" / "dota" / "bin" / "win64" / "server.dll"
     if not server.exists():
         raise ValueError(f"neutral binary does not exist: {server}")
     units = unit_definitions(tools, addon, map_name)
-    return {"compositions": neutral_camps.extract(server, units, dimensions)}
+    compositions = neutral_camps.extract(server, units, dimensions)
+    return {"compositions": compositions, **neutral_lookups(tools, compositions, dimensions[1])}
 
 
 def unit_definitions(tools, addon, map_name):
@@ -808,8 +884,12 @@ def export(tools, addon, map_name, out, log=print, cell=None, neutrals="auto"):
         from . import live_neutrals
         # A base map runs itself in the temporary addon; an addon's map is
         # replaced by stock Dota's (its own units and scripts stay out).
-        dota_creep_groups = {"compositions": live_neutrals.capture_compositions(
-            tools, neutral_shape, log=log, map_name="dota" if addon else map_name)}
+        compositions = live_neutrals.capture_compositions(
+            tools, neutral_shape, log=log, map_name="dota" if addon else map_name)
+        dota_creep_groups = {
+            "compositions": compositions,
+            **neutral_lookups(tools, compositions, neutral_shape[1]),
+        }
     extra = {"dota_creep_groups": dota_creep_groups} if dota_creep_groups else {}
     converted = converted_mapdata(groups, stats, camp_polygons)
     converted["data"].update(extra)

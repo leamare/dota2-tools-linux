@@ -43,6 +43,8 @@ Each camp includes its spawn-type range, forced subtype, batch limit, upgrade co
 
 Both enabled modes add `dota_creep_groups.compositions`. The outer array uses one-based spawn-group IDs; index zero is null. The inner array uses zero-based difficulty. Each entry maps exact unit classnames to counts. A valid empty combination is `{}`.
 
+The same object also contains Hammer's `aggroTypes`, `neutralTypes` and `pullTypes` labels, plus `spawnTypes` display names. `spawnTypes` mirrors the composition dimensions; a missing group or empty composition has a null entry. Extra difficulties found on map spawners extend `neutralTypes`, using `Difficulty N` when Hammer has no newer label. These labels are descriptive only; compositions remain authoritative.
+
 The selected map's spawners determine the requested group range and difficulty count. This avoids imposing current Dota's dimensions on older builds.
 
 ### Binary extraction

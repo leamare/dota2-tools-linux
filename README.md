@@ -165,7 +165,7 @@ Neutral composition modes:
 | `binary` | Read native compositions from the active Windows `server.dll`. |
 | `inject` | Spawn every group/difficulty combination in a temporary addon and capture exact compositions through VConsole. A base map runs itself in that addon; an addon's map is replaced by stock Dota's. |
 
-Live capture is automatic, headless and silent. It removes its temporary addon and processes afterward and does not modify or run the selected addon.
+Every enabled mode exports `aggroTypes`, `neutralTypes`, `pullTypes` and `spawnTypes` alongside `compositions`. Spawn-group names and null entries mirror the composition matrix; other labels describe engine enums.
 
 See [Map metadata details](docs/MAP_METADATA.md) for output structure, neutral extraction, elevation and compatibility behavior.
 
