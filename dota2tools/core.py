@@ -633,15 +633,40 @@ def create_addon(tools, folder, title="", map_name="", base=TEMPLATE_ADDON, base
 
 # --- downloading ------------------------------------------------------------
 
+def format_error(exc):
+    """A one-line error for the UI. OSError's repr drops the path; str keeps it."""
+    if isinstance(exc, OSError):
+        parts = [exc.strerror or str(exc)]
+        if getattr(exc, "filename", None):
+            parts.append(f"({exc.filename})")
+        if getattr(exc, "filename2", None):
+            parts.append(f"→ {exc.filename2}")
+        detail = " ".join(parts)
+        return f"{type(exc).__name__}: {detail}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def depotdownloader(tools):
     exe = tools.meta / "depotdownloader" / "DepotDownloader"
     if not exe.exists():
         exe.parent.mkdir(parents=True, exist_ok=True)
         zpath = exe.parent / "dd.zip"
-        urllib.request.urlretrieve(DEPOTDOWNLOADER, zpath)
-        with zipfile.ZipFile(zpath) as z:
-            z.extractall(exe.parent)
-        zpath.unlink()
+        try:
+            urllib.request.urlretrieve(DEPOTDOWNLOADER, zpath)
+        except OSError as e:
+            raise SystemExit(f"could not download DepotDownloader from {DEPOTDOWNLOADER}: {format_error(e)}") from e
+        try:
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(exe.parent)
+        except (OSError, zipfile.BadZipFile) as e:
+            raise SystemExit(f"could not unpack DepotDownloader ({zpath}): {format_error(e)}") from e
+        finally:
+            zpath.unlink(missing_ok=True)
+        if not exe.exists():
+            found = sorted(p.name for p in exe.parent.iterdir() if p.is_file())
+            raise SystemExit(
+                f"DepotDownloader binary missing after unpack at {exe}"
+                + (f" (found: {', '.join(found)})" if found else " (folder empty)"))
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
     return exe
 
@@ -653,7 +678,13 @@ class TerminalUI:
         print(text, flush=True)
 
     def run(self, cmd):
-        return subprocess.call(cmd)
+        try:
+            return subprocess.call(cmd)
+        except FileNotFoundError as e:
+            raise SystemExit(
+                f"could not run {cmd[0]}: {format_error(e)}. "
+                f"If this is DepotDownloader, delete {Path(cmd[0]).parent} and try Install again "
+                f"(or check the machine is x86_64 with /lib64/ld-linux-x86-64.so.2).") from e
 
 
 # Where the Steam client's download_depot puts a depot: steamapps/content

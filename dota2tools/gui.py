@@ -44,8 +44,14 @@ class DDRunner:
         self.app.call(self.app.log, text)
 
     def run(self, cmd):
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             bufsize=0)
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 bufsize=0)
+        except FileNotFoundError as e:
+            raise SystemExit(
+                f"could not run {cmd[0]}: {core.format_error(e)}. "
+                f"If this is DepotDownloader, delete {Path(cmd[0]).parent} and try Install again "
+                f"(or check the machine is x86_64 with /lib64/ld-linux-x86-64.so.2).") from e
         buf, qr, last = b"", None, -10.0
         while True:
             chunk = os.read(p.stdout.fileno(), 4096)
@@ -244,10 +250,11 @@ class App(QtWidgets.QMainWindow):
                     core.notify(f"{notify}: stopped", str(e))
                 self.call(QtWidgets.QMessageBox.warning, self, "Dota 2 Workshop Tools", str(e))
             except Exception as e:      # noqa: BLE001 -- shown, not swallowed
-                self.call(self.log, f"error: {e!r}")
+                msg = core.format_error(e)
+                self.call(self.log, f"error: {msg}")
                 if notify:
-                    core.notify(f"{notify}: error", repr(e))
-                self.call(QtWidgets.QMessageBox.critical, self, "Dota 2 Workshop Tools", repr(e))
+                    core.notify(f"{notify}: error", msg)
+                self.call(QtWidgets.QMessageBox.critical, self, "Dota 2 Workshop Tools", msg)
             finally:
                 self.busy = False
                 self.call(self.progress, None)
