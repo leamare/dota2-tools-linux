@@ -8,7 +8,7 @@ The launcher also includes a map renderer, map metadata exporter, VConsole clien
 
 ### Requirements
 
-- Native Linux Steam, running and logged in.
+- Native Linux Steam (including Flatpak), running and logged in.
 - Native Dota 2, installed and up to date.
 - The free Dota 2 Workshop Tools DLC on your Steam account.
 - Proton Experimental. It can be selected or installed later in the launcher.
@@ -48,7 +48,7 @@ The AppImage already contains Python, Qt, Pillow, NumPy and OpenCV. Installing, 
 
 ### First start
 
-The installer finds Steam and Dota automatically. Check the paths, select Proton and choose how to download the Workshop Tools DLC:
+The installer finds Steam and Dota automatically (native `~/.local/share/Steam`, `~/.steam/steam`, and Flatpak). If detection fails, set the Steam folder in the installer, in Settings, or with `--steam`. Check the paths, select Proton and choose how to download the Workshop Tools DLC:
 
 - **Steam account:** enter your password and Steam Guard once. The login is remembered for updates.
 - **QR code:** approve the login in the Steam mobile app.

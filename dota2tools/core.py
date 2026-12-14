@@ -38,7 +38,6 @@ LOGIN_DEPOTS = {381450}
 DEPOTDOWNLOADER = ("https://github.com/SteamRE/DepotDownloader/releases/download/"
                    "DepotDownloader_3.4.0/DepotDownloader-linux-x64.zip")
 DEFAULT_DIR = Path.home() / ".local" / "share" / "dota2-workshop-tools"
-STEAM_ROOT = Path.home() / ".local" / "share" / "Steam"
 APP_DIR = Path(__file__).resolve().parents[1]      # this repository (or its installed copy)
 APPIMAGE = os.environ.get("APPIMAGE", "")          # the AppImage this runs from, if one
 # Files this size and over are linked; smaller ones copied.
@@ -52,6 +51,37 @@ SKIP_FILES = {"game/dota.sh"}
 SHARED_DIRS = ["game/dota_addons", "content/dota_addons"]
 # Addon folders that are not addons.
 NOT_ADDONS = {"vpks"}
+
+
+def steam_candidates():
+    """Common Steam install roots on Linux (native XDG, ~/.steam links, Flatpak)."""
+    home = Path.home()
+    return [
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "steam",
+        home / ".steam" / "root",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+    ]
+
+
+def find_steam():
+    """Steam's folder: the first candidate with steamapps/libraryfolders.vdf.
+    Falls back to the native XDG path when none exist (defaults / UI seed)."""
+    seen = set()
+    for cand in steam_candidates():
+        try:
+            p = cand.resolve()
+        except OSError:
+            p = cand
+        if p in seen:
+            continue
+        seen.add(p)
+        if (p / "steamapps" / "libraryfolders.vdf").is_file():
+            return p
+    return steam_candidates()[0]
+
+
+STEAM_ROOT = find_steam()
 
 DEFAULT_SETTINGS = {
     "steam": str(STEAM_ROOT),
@@ -260,11 +290,24 @@ def appinfo(steam, apps=None):
 def find_native(steam, native=""):
     """The native Dota 2 install: (folder, appmanifest)."""
     steam = Path(steam)
-    libs = vdf_text((steam / "steamapps" / "libraryfolders.vdf").read_text())
+    vdf = steam / "steamapps" / "libraryfolders.vdf"
+    try:
+        text = vdf.read_text()
+    except OSError:
+        tried = ", ".join(str(p) for p in steam_candidates())
+        raise SystemExit(
+            f"Steam's libraryfolders.vdf not found at {vdf}. "
+            f"Set the Steam folder with --steam PATH or in Settings "
+            f"(common locations: {tried})"
+        ) from None
+    libs = vdf_text(text)
     for lib in libs.get("libraryfolders", {}).values():
         if str(APP) in lib.get("apps", {}):
             apps = Path(lib["path"]) / "steamapps"
-            man = vdf_text((apps / f"appmanifest_{APP}.acf").read_text())["AppState"]
+            try:
+                man = vdf_text((apps / f"appmanifest_{APP}.acf").read_text())["AppState"]
+            except OSError as e:
+                raise SystemExit(f"Dota 2's appmanifest is unreadable at {apps}: {e}") from None
             return Path(native) if native else apps / "common" / man["installdir"], man
     raise SystemExit("Dota 2 is not installed in any Steam library")
 
