@@ -82,6 +82,39 @@ def find_steam():
 
 
 STEAM_ROOT = find_steam()
+FLATPAK_STEAM = "com.valvesoftware.Steam"
+
+
+def flatpak_home(steam):
+    """Flatpak Steam's app folder (its sandbox home, ~/.var/app/<id>) when
+    `steam` is inside it, else None."""
+    app = Path.home() / ".var" / "app" / FLATPAK_STEAM
+    try:
+        Path(steam).resolve().relative_to(app.resolve())
+    except (ValueError, OSError):
+        return None
+    return app
+
+
+def flatpak_env(steam, env, mounts=()):
+    """Experimental Flatpak Steam support, in place. Steam's IPC pipe
+    (~/.steam/steam.pipe) is in the sandbox's home, which on the host is the
+    app folder; Proton, run outside the sandbox, would look in the real home
+    and its steam.exe stub fails ("Assertion failed ... !status"). Its home
+    is pointed at the app folder and the pipe's folder is mounted into the
+    runtime. Does nothing for any other Steam. Returns the app folder or None."""
+    app = flatpak_home(steam)
+    if app is None:
+        return None
+    env["HOME"] = str(app)
+    mount = str(app / ".steam")
+    parts = [p for p in env.get("STEAM_COMPAT_MOUNTS", "").split(":") if p]
+    env["STEAM_COMPAT_MOUNTS"] = ":".join(dict.fromkeys(parts + [mount, *map(str, mounts)]))
+    return app
+
+
+FLATPAK_NOTE = ("Flatpak Steam detected: support is experimental. If the tools fail with "
+                "\"Assertion failed ... !status\", use a native Steam install.")
 
 DEFAULT_SETTINGS = {
     "steam": str(STEAM_ROOT),
@@ -228,17 +261,60 @@ def vdf_text(text):
     return block(0)[0]
 
 
-def appinfo(steam, apps=None):
-    """{appid: KeyValues} from Steam's appinfo cache (format 29 with a string
-    table, or 28 without): the apps named, or every app it knows."""
-    b = (Path(steam) / "appcache" / "appinfo.vdf").read_bytes()
+def _appinfo_shard(appid):
+    """Shard index of an app id (MurmurHash3 32-bit finalizer, low byte)."""
+    h = appid & 0xFFFFFFFF
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h & 0xFF
+
+
+def _binary_kv(b, p, strings=None):
+    """Binary KeyValues at offset p: ({...}, next offset). strings: table for
+    indexed keys (formats 29 and 42); None for inline keys (28)."""
+    d = {}
+    while True:
+        t = b[p]
+        p += 1
+        if t == 8:
+            return d, p
+        if strings is not None:
+            k = strings[struct.unpack_from("<I", b, p)[0]]
+            p += 4
+        else:
+            e = b.index(b"\0", p)
+            k = b[p:e].decode("utf-8", "replace")
+            p = e + 1
+        if t == 0:
+            v, p = _binary_kv(b, p, strings)
+        elif t == 1:
+            e = b.index(b"\0", p)
+            v = b[p:e].decode("utf-8", "replace")
+            p = e + 1
+        elif t in (2, 3):
+            v = struct.unpack_from("<i" if t == 2 else "<f", b, p)[0]
+            p += 4
+        elif t in (7, 10):
+            v = struct.unpack_from("<Q" if t == 7 else "<q", b, p)[0]
+            p += 8
+        else:
+            raise ValueError(f"appinfo: unknown type {t}")
+        d[k] = v
+
+
+def _appinfo_legacy(b, apps=None):
+    """Single-file appinfo.vdf: format 29 (string table) or 28 (inline keys)."""
     magic, = struct.unpack_from("<I", b, 0)
     v29 = magic == 0x07564429
-    strings, pos = [], 8
+    strings, pos = None, 8
     if v29:
         stoff, = struct.unpack_from("<q", b, 8)
         n, = struct.unpack_from("<I", b, stoff)
         p = stoff + 4
+        strings = []
         for _ in range(n):
             e = b.index(b"\0", p)
             strings.append(b[p:e].decode("utf-8", "replace"))
@@ -246,44 +322,91 @@ def appinfo(steam, apps=None):
         pos, end = 16, stoff
     else:
         end = len(b)
-
-    def kv(p):
-        d = {}
-        while True:
-            t = b[p]
-            p += 1
-            if t == 8:
-                return d, p
-            if v29:
-                k = strings[struct.unpack_from("<I", b, p)[0]]
-                p += 4
-            else:
-                e = b.index(b"\0", p)
-                k = b[p:e].decode("utf-8", "replace")
-                p = e + 1
-            if t == 0:
-                v, p = kv(p)
-            elif t == 1:
-                e = b.index(b"\0", p)
-                v = b[p:e].decode("utf-8", "replace")
-                p = e + 1
-            elif t in (2, 3):
-                v = struct.unpack_from("<i" if t == 2 else "<f", b, p)[0]
-                p += 4
-            elif t in (7, 10):
-                v = struct.unpack_from("<Q" if t == 7 else "<q", b, p)[0]
-                p += 8
-            else:
-                raise ValueError(f"appinfo: unknown type {t}")
-            d[k] = v
     out = {}
     while pos < end:
         appid, size = struct.unpack_from("<II", b, pos)
         if appid == 0:
             break
         if apps is None or appid in apps:
-            out[appid] = kv(pos + 8 + 4 + 4 + 8 + 20 + 4 + 20)[0].get("appinfo", {})
+            # Skip size's payload header to the binary VDF (and its SHA-1).
+            out[appid] = _binary_kv(b, pos + 8 + 4 + 4 + 8 + 20 + 4 + 20, strings)[0].get("appinfo", {})
         pos += 8 + size
+    return out
+
+
+def _appinfo_v42(b, apps=None):
+    """One v42 shard file (appcache/appinfo/appinfo_XX.vdf)."""
+    magic, = struct.unpack_from("<I", b, 0)
+    if magic != 0x0756442A:
+        raise ValueError(f"appinfo shard: unexpected magic {magic:#x}")
+    # Header: magic, universe, shard, count, apps, index size, string count,
+    # string table size, data size, index CRC, header CRC.
+    (_, _, _, _, app_count, index_size, string_count, string_table_size,
+     _, _, _) = struct.unpack_from("<11I", b, 0)
+    index_pos = 44
+    strings_pos = index_pos + index_size
+    data_pos = strings_pos + string_table_size
+    strings = []
+    p = strings_pos
+    for _ in range(string_count):
+        e = b.index(b"\0", p)
+        strings.append(b[p:e].decode("utf-8", "replace"))
+        p = e + 1
+    out = {}
+    pos = index_pos
+    for _ in range(app_count):
+        appid, data_offset, _data_size, summary_size = struct.unpack_from("<4I", b, pos)
+        pos += 16 + summary_size
+        if apps is not None and appid not in apps:
+            continue
+        # Data entry: binary SHA-1, then binary VDF.
+        out[appid] = _binary_kv(b, data_pos + data_offset + 20, strings)[0].get("appinfo", {})
+    return out
+
+
+def appinfo(steam, apps=None):
+    """{appid: KeyValues} from Steam's appinfo cache: the apps named, or every
+    app it knows. Prefers the single appcache/appinfo.vdf (formats 28/29);
+    when Steam has converted it, reads the v42 shards under appcache/appinfo/."""
+    steam = Path(steam)
+    single = steam / "appcache" / "appinfo.vdf"
+    if single.is_file():
+        return _appinfo_legacy(single.read_bytes(), apps)
+    shard_dir = steam / "appcache" / "appinfo"
+    if not shard_dir.is_dir():
+        raise SystemExit(
+            f"Steam's appinfo cache not found at {single} or {shard_dir}. "
+            f"Is Steam installed and has it been run at least once?"
+        )
+    if apps is None:
+        files = sorted(shard_dir.glob("appinfo_*.vdf"))
+    else:
+        files = []
+        seen = set()
+        for appid in apps:
+            name = f"appinfo_{_appinfo_shard(appid):02x}.vdf"
+            if name in seen:
+                continue
+            seen.add(name)
+            path = shard_dir / name
+            if path.is_file():
+                files.append(path)
+    if not files:
+        raise SystemExit(f"no appinfo shard files in {shard_dir}")
+    out = {}
+    for path in files:
+        raw = path.read_bytes()
+        if len(raw) < 44:               # empty stub left beside real shards
+            continue
+        try:
+            out.update(_appinfo_v42(raw, apps))
+        except (ValueError, struct.error, IndexError) as e:
+            raise SystemExit(f"unreadable appinfo shard {path}: {e}") from None
+    if apps is not None and not out and files:
+        raise SystemExit(
+            f"Steam's appinfo shards in {shard_dir} have no data for "
+            f"{', '.join(str(a) for a in sorted(apps))}"
+        )
     return out
 
 
@@ -330,7 +453,16 @@ def target(steam, native=""):
 
 
 def steam_running():
-    return subprocess.call(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL) == 0
+    if subprocess.call(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL) == 0:
+        return True
+    if shutil.which("flatpak"):             # Flatpak Steam, if its process isn't named steam
+        try:
+            out = subprocess.run(["flatpak", "ps", "--columns=application"], capture_output=True,
+                                 text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return FLATPAK_STEAM in out.split()
+    return False
 
 
 @functools.lru_cache(maxsize=8)
@@ -1032,6 +1164,7 @@ def launch_command(tools, exe="dota2.exe", args=()):
                STEAM_COMPAT_INSTALL_PATH=str(root),
                STEAM_COMPAT_APP_ID=str(APP), SteamAppId=str(APP), SteamGameId=str(APP),
                STEAM_COMPAT_MOUNTS=":".join(dict.fromkeys(p for p in (str(tools.root), str(root), native) if p)))
+    flatpak_env(steam, env)
     from . import proton
     cmd = [proton_script(tools), "waitforexitandrun", str(bindir / exe)] + list(args)
     sniper = proton.runtime_entry(steam)
@@ -1088,6 +1221,7 @@ def proton_run(tools, exe, args, prefix_name="cli_prefix", gpu=False):
     prefix.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, STEAM_COMPAT_DATA_PATH=str(prefix),
                STEAM_COMPAT_CLIENT_INSTALL_PATH=str(tools.steam), PROTON_USE_XALIA="0")
+    flatpak_env(tools.steam, env)
     if not gpu:
         # No display and software GL: enough for every resource but a map,
         # whose light baking stalls on it (the map's compile is gpu=True).
