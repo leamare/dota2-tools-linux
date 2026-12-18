@@ -74,6 +74,8 @@ def cmd_install(tools, args):
 
 def cmd_launch(tools, args, extra):
     s = tools.settings
+    if core.flatpak_home(tools.steam):
+        print(core.FLATPAK_NOTE, file=sys.stderr)
     for text, appid in proton.problems(tools):
         print(text + (f": dota2-tools proton install {appid}" if appid else ""), file=sys.stderr)
     if proton.problems(tools):

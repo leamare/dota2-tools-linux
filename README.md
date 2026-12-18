@@ -8,7 +8,9 @@ The launcher also includes a map renderer, map metadata exporter, VConsole clien
 
 ### Requirements
 
-- Native Linux Steam (including Flatpak), running and logged in.
+- Native Linux Steam, running and logged in. Flatpak Steam is found, but support is experimental and untested:
+  the launcher points Proton at the Flatpak's home (`~/.var/app/com.valvesoftware.Steam`) so it can reach Steam.
+  If the tools fail with `Assertion failed ... !status` (`steamclient_main.c`), use a native Steam install.
 - Native Dota 2, installed and up to date.
 - The free Dota 2 Workshop Tools DLC on your Steam account.
 - Proton Experimental. It can be selected or installed later in the launcher.
@@ -68,6 +70,7 @@ To add the launcher to Steam, close Steam and use **Tools → Add to Steam**.
 
 ## How it works
 
+- Steam's appinfo cache is read from `appcache/appinfo.vdf`, or from the newer sharded files under `appcache/appinfo/` when Steam has converted it.
 - [DepotDownloader](https://github.com/SteamRE/DepotDownloader) downloads Windows binaries, shaders and the Workshop Tools at the same build as native Dota.
 - Shared game content is linked or copied from the native installation. Steam's files are not modified.
 - `game/dota_addons` and `content/dota_addons` are shared, so native Dota and Proton see the same addons.

@@ -667,6 +667,8 @@ class Launcher(App):
                                       self.vcon.isChecked() if addon is None else True,
                                       self.extra.text() if extra is None else extra)
         cmd, env, cwd = core.launch_command(self.tools, exe, args)
+        if core.flatpak_home(self.tools.steam):
+            self.log(core.FLATPAK_NOTE)
         logf = open(self.tools.meta / "game.log", "w")
         p = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         self.log(f"started {exe} {' '.join(args)} (output: {self.tools.meta / 'game.log'})")
